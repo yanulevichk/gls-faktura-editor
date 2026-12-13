@@ -917,7 +917,7 @@ function applyRates(changedGroup) {
       const res = applyTierLabels(members, g.labels);
       const where = rates.delivery.length > 1 ? ` (grupa ${groupNo(g.code)})` : '';
       if (res.redistributed) tierNote = `Пороги ${res.thresholds.join(' / ')}${where}: количества paczek по тирам пересчитаны (сводка и каждая машина группы).`;
-      else if (res.reason) tierNote = `Пороги не распознаны (${res.reason})${where} — изменены только названия тиров.`;
+      else if (res.reason) tierNote = `Изменены только названия тиров${where}: ${res.reason}.`;
     }
     members.forEach((v) => {
       v.delivery.tiers.forEach((t, i) => {

@@ -158,6 +158,7 @@ export function applyTierLabels(vehicles, newLabels) {
       if (newLabels[i] !== undefined) t.label = newLabels[i];
     });
   });
+  if (newLabels.length < 2) return { redistributed: false, thresholds: null, reason: 'в группе один тир — все paczki идут по одной ставке, делить нечего' };
   if (!newT) return { redistributed: false, thresholds: null, reason: 'в названиях тиров не распознаны возрастающие числовые пороги' };
   const same = oldT && oldT.length === newT.length && oldT.every((t, i) => t === newT[i]);
   if (same) return { redistributed: false, thresholds: newT };
