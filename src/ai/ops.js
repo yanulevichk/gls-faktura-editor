@@ -9,17 +9,35 @@
 // всех операций) пересчитывает всё остальное — как и везде в приложении.
 
 import { formatPLN } from '../format.js';
-import { getTierTemplate } from '../model.js';
+import { getTierTemplate, groupCodes, vehiclesOfGroup } from '../model.js';
 import { applyTierLabels, parseThresholds } from '../tiers.js';
 
 const BLOCK_LABELS = {
+  daily: 'Pojazdy (za dzień)',
   ooh: 'OOH',
   surcharges: 'Usługi (Dopłaty)',
   bonusMalus: 'Bonus/Malus',
   extra: 'Dodatkowe pozycje',
   fees: 'Opłaty',
 };
-const VEHICLE_BLOCKS = ['ooh', 'surcharges', 'bonusMalus', 'extra'];
+const VEHICLE_BLOCKS = ['daily', 'ooh', 'surcharges', 'bonusMalus', 'extra'];
+
+/**
+ * Группа доставки для setRates/setTierLabels: без op.group — основная; с
+ * op.group — код целиком ("5000000712/000016") или его хвост ("000016", "16").
+ * @returns {{code:string, members:object[], main:boolean}|null}
+ */
+function resolveDeliveryGroup(invoice, group) {
+  const codes = groupCodes(invoice, 'delivery');
+  if (group === undefined || group === null || group === '') {
+    return { code: codes[0], members: vehiclesOfGroup(invoice, 'delivery', codes[0]), main: true };
+  }
+  const g = String(group).trim();
+  const tail = (c) => c.split('/').pop();
+  const code = codes.find((c) => c === g || tail(c) === g || tail(c).replace(/^0+/, '') === g.replace(/^0+/, ''));
+  if (!code) return null;
+  return { code, members: vehiclesOfGroup(invoice, 'delivery', code), main: code === codes[0] };
+}
 const FIELD_LABELS = { qty: 'Ilość', unitPrice: 'Cena', value: 'Wartość' };
 
 function zlToGr(zl) {
@@ -53,33 +71,41 @@ export function resolveOp(invoice, op) {
     return { op, ok: false, description: 'Некорректная операция (не объект с полем "op")', error: 'bad-op' };
   }
 
-  if (op.op === 'setRates') {
-    const rates = op.rates;
-    // число ставок = число тиров ТЕКУЩЕЙ фактуры (2, 3, 4… — не константа)
-    const tierCount = getTierTemplate(invoice).labels.length;
-    const valid = Array.isArray(rates) && rates.length === tierCount && rates.every((r) => typeof r === 'number' && Number.isFinite(r));
-    if (!valid) {
-      return { op, ok: false, description: `setRates: ожидался массив из ${tierCount} чисел (zł) — по одной ставке на тир`, error: 'bad-rates' };
+  if (op.op === 'setRates' || op.op === 'setTierLabels') {
+    // Ставки/пороги — к машинам ОДНОЙ группы доставки (основной или op.group):
+    // у разных групп разное число тиров и свои ставки (Listopad 2026).
+    const grp = resolveDeliveryGroup(invoice, op.group);
+    if (!grp) {
+      return { op, ok: false, description: `Группа доставки «${op.group}» не найдена`, error: 'no-group' };
     }
-    const gr = rates.map(zlToGr);
-    return {
-      op,
-      ok: true,
-      description: `Ставки доставки (все машины): ${gr.map((g) => formatPLN(g)).join(' / ')} zł`,
-      apply: () => {
-        invoice.vehicles.forEach((v) => {
-          v.delivery.tiers.forEach((t, i) => {
-            t.rate = gr[i];
-          });
-        });
-      },
-    };
-  }
+    const multi = groupCodes(invoice, 'delivery').filter((c) => vehiclesOfGroup(invoice, 'delivery', c).length).length > 1;
+    const scope = multi ? `grupa ${grp.code.split('/').pop()}` : 'все машины';
+    const tierCount = getTierTemplate(invoice, grp.main ? undefined : grp.code).labels.length;
 
-  if (op.op === 'setTierLabels') {
-    // пороги (названия тиров) — ровно по одному на тир текущей фактуры, ко всем машинам
+    if (op.op === 'setRates') {
+      const rates = op.rates;
+      // число ставок = число тиров группы ТЕКУЩЕЙ фактуры (1, 2, 3, 4… — не константа)
+      const valid = Array.isArray(rates) && rates.length === tierCount && rates.every((r) => typeof r === 'number' && Number.isFinite(r));
+      if (!valid) {
+        return { op, ok: false, description: `setRates: ожидался массив из ${tierCount} чисел (zł) — по одной ставке на тир`, error: 'bad-rates' };
+      }
+      const gr = rates.map(zlToGr);
+      return {
+        op,
+        ok: true,
+        description: `Ставки доставки (${scope}): ${gr.map((g) => formatPLN(g)).join(' / ')} zł`,
+        apply: () => {
+          grp.members.forEach((v) => {
+            v.delivery.tiers.forEach((t, i) => {
+              if (gr[i] !== undefined) t.rate = gr[i];
+            });
+          });
+        },
+      };
+    }
+
+    // пороги (названия тиров) — ровно по одному на тир группы
     const labels = op.labels;
-    const tierCount = getTierTemplate(invoice).labels.length;
     const valid = Array.isArray(labels) && labels.length === tierCount && labels.every((l) => typeof l === 'string' && l.trim());
     if (!valid) {
       return { op, ok: false, description: `setTierLabels: ожидался массив из ${tierCount} непустых строк — по одному порогу на тир`, error: 'bad-labels' };
@@ -90,10 +116,10 @@ export function resolveOp(invoice, op) {
       op,
       ok: true,
       description: thresholds
-        ? `Пороги доставки (все машины): ${clean.join(' / ')} — количества paczek по тирам будут пересчитаны`
-        : `Названия тиров (все машины): ${clean.join(' / ')} — числовые пороги не распознаны, количества не меняются`,
+        ? `Пороги доставки (${scope}): ${clean.join(' / ')} — количества paczek по тирам будут пересчитаны`
+        : `Названия тиров (${scope}): ${clean.join(' / ')} — числовые пороги не распознаны, количества не меняются`,
       // applyTierLabels меняет названия и перераспределяет qty по тирам (src/tiers.js)
-      apply: () => applyTierLabels(invoice.vehicles, clean),
+      apply: () => applyTierLabels(grp.members, clean),
     };
   }
 

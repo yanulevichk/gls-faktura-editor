@@ -86,17 +86,21 @@ function moneyClass(value) {
 
 const ROW_LABELS = {
   doreczenie: 'Doręczenie',
+  dzien: 'Doręczenie (za dzień)',
   odbior: 'Odbiór',
   uslugi: 'Usługi',
   bonusMalus: 'Bonus/Malus',
   dodatkowe: 'Dodatkowe pozycje',
   ooh: 'OOH',
 };
+// строки, которые показываются только когда не 0 (оплата за день есть не у всех)
+const OPTIONAL_ROWS = new Set(['dzien']);
 
 function renderBreakdown(breakdown) {
   const table = el('table', { className: 'sal-breakdown' });
   const tbody = el('tbody');
   Object.entries(ROW_LABELS).forEach(([key, label]) => {
+    if (OPTIONAL_ROWS.has(key) && !breakdown[key]) return;
     const tr = el('tr');
     tr.appendChild(text('td', label));
     tr.appendChild(text('td', formatPLN(breakdown[key]), { className: moneyClass(breakdown[key]) }));
@@ -216,6 +220,7 @@ const SUMMARY_LIGHT_SEP = '─'.repeat(23);
 const SUMMARY_ROW_WIDTH = 24;
 const SUMMARY_ROW_LABELS = [
   ['doreczenie', 'Доставка:'],
+  ['dzien', 'За дни:'],
   ['odbior', 'Отборы:'],
   ['ooh', 'ООН:'],
   ['uslugi', 'Услуги:'],
@@ -244,6 +249,7 @@ export function buildSummaryText(compared, current) {
     lines.push(courierHeaderLabel(row));
     lines.push(SUMMARY_LIGHT_SEP);
     SUMMARY_ROW_LABELS.forEach(([key, label]) => {
+      if (OPTIONAL_ROWS.has(key) && !row.breakdown[key]) return;
       lines.push(summaryRow(label, formatMoneyForSummary(row.breakdown[key])));
     });
     lines.push(SUMMARY_LIGHT_SEP);

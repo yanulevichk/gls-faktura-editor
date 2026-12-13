@@ -26,13 +26,22 @@
 //     bars: [{ type:'lg', text } | { type:'sm', variant:'group'|'vehicleGroup'|'vehicle', id, code }],
 //     tables: [{ kind, nameHeader, cenaHeader, rows:[{name, qty, unitPrice, value, vehicle?, opis?}],
 //                razemLabel, razemQty|null, razemValue }] }
-//   kind блока: 'overall-pickup' | 'overall-delivery' | 'pickup' | 'delivery' | 'ooh' | 'uslugi' |
-//               'wynagrodzenie' | 'oplaty'
-//   kind таблицы: 'pickup' | 'tiers' | 'ooh' | 'surcharges' | 'bonusMalus' | 'extra' | 'wyn' | 'fees'
+//   kind блока: 'overall-pickup' | 'overall-delivery' | 'pickup' | 'delivery' | 'daily' | 'ooh' | 'uslugi' |
+//               'wynagrodzenie' | 'oplaty'   (overall-* — по одной сводке на группу; groupCode — её код)
+//   kind таблицы: 'pickup' | 'tiers' | 'daily' | 'ooh' | 'surcharges' | 'bonusMalus' | 'extra' | 'wyn' | 'fees'
 // key — стабильный идентификатор для сопоставления «наша ↔ оригинал»
 // (вкладка сравнения): kind + машина + seg.
 
-import { DEFAULT_GROUP_CODES, getTierTemplate, getPickupTemplate, realVehicles, VIRTUAL_VEHICLE_ID } from './model.js';
+import {
+  DEFAULT_GROUP_CODES,
+  getTierTemplate,
+  getPickupTemplate,
+  realVehicles,
+  groupCodes,
+  vehicleGroupCode,
+  hasDaily,
+  VIRTUAL_VEHICLE_ID,
+} from './model.js';
 
 export const USLUGI_TABLE_ORDER = ['surcharges', 'bonusMalus', 'extra'];
 export const USLUGI_TABLE_LABELS = {
@@ -49,6 +58,7 @@ const CENA_SPACED = 'Cena jedn. (PLN)';
 
 const A_OVERALL = 'Łączny przegląd dla wszystkich grup pojazdów (za paczkę)';
 const A_VEHICLE_GROUP = 'Pojazdy z grupy pojazdów (za paczkę)';
+const A_DAILY = 'Pojazdy (za dzień)';
 
 const hasPickup = (v) => !(v.pickup.qty === 0 && v.pickup.value === 0);
 const hasDelivery = (v) => !(v.delivery.razemQty === 0 && v.delivery.razemValue === 0);
@@ -60,16 +70,26 @@ function sumValue(rows) {
   return rows.reduce((s, r) => s + r.value, 0);
 }
 
-function overallPickupBlock(invoice, groups) {
-  const g = invoice.summary.pickupGroup;
-  const tpl = getPickupTemplate(invoice);
+// Групп одного типа в фактуре может быть несколько (Listopad 2026: доставка
+// .../000010 и .../000016) — у каждой своя сводка «Łączny przegląd». Ключ
+// сводки основной группы прежний ('overall-delivery'), у остальных — с кодом.
+const overallKey = (kind, code, groups) => (code === groups[kind] ? `overall-${kind}` : `overall-${kind}:${code}`);
+// Есть ли что печатать в сводке группы: GLS не печатает сводку с 0 paczek.
+const groupHas = (invoice, kind, code) =>
+  realVehicles(invoice).some((v) => vehicleGroupCode(invoice, v, kind) === code && (kind === 'pickup' ? hasPickup(v) : hasDelivery(v)));
+
+function overallPickupBlock(invoice, groups, code = groups.pickup) {
+  const sums = (invoice.summary.pickupGroups || []).find((x) => x.code === code);
+  const g = sums || invoice.summary.pickupGroup;
+  const tpl = getPickupTemplate(invoice, code === groups.pickup ? undefined : code);
   return {
-    key: 'overall-pickup',
+    key: overallKey('pickup', code, groups),
     kind: 'overall-pickup',
+    groupCode: code,
     vehicle: null,
     seg: null,
     page: null,
-    bars: [{ type: 'lg', text: A_OVERALL }, { type: 'sm', variant: 'group', code: groups.pickup }],
+    bars: [{ type: 'lg', text: A_OVERALL }, { type: 'sm', variant: 'group', code }],
     tables: [
       {
         kind: 'pickup',
@@ -84,22 +104,24 @@ function overallPickupBlock(invoice, groups) {
   };
 }
 
-function overallDeliveryBlock(invoice, groups) {
-  const g = invoice.summary.deliveryGroup;
-  const tpl = getTierTemplate(invoice);
+function overallDeliveryBlock(invoice, groups, code = groups.delivery) {
+  const sums = (invoice.summary.deliveryGroups || []).find((x) => x.code === code);
+  const g = sums || invoice.summary.deliveryGroup;
+  const tpl = getTierTemplate(invoice, code === groups.delivery ? undefined : code);
   return {
-    key: 'overall-delivery',
+    key: overallKey('delivery', code, groups),
     kind: 'overall-delivery',
+    groupCode: code,
     vehicle: null,
     seg: null,
     page: null,
-    bars: [{ type: 'lg', text: A_OVERALL }, { type: 'sm', variant: 'group', code: groups.delivery }],
+    bars: [{ type: 'lg', text: A_OVERALL }, { type: 'sm', variant: 'group', code }],
     tables: [
       {
         kind: 'tiers',
         nameHeader: 'Paczki',
         cenaHeader: CENA_TIGHT,
-        rows: g.tiers.map((t, i) => ({ name: tpl.labels[i] ?? '', qty: t.qty, unitPrice: tpl.rates[i] ?? 0, value: t.value })),
+        rows: g.tiers.map((t, i) => ({ name: tpl.labels[i] ?? t.label ?? '', qty: t.qty, unitPrice: tpl.rates[i] ?? t.rate ?? 0, value: t.value })),
         razemLabel: 'Doręczenie, za paczkę',
         razemQty: g.razemQty,
         razemValue: g.razemValue,
@@ -108,14 +130,14 @@ function overallDeliveryBlock(invoice, groups) {
   };
 }
 
-function pickupBlock(v, groups) {
+function pickupBlock(v, groups, invoice) {
   return {
     key: `pickup:${v.id}`,
     kind: 'pickup',
     vehicle: v.id,
     seg: null,
     page: null,
-    bars: [{ type: 'lg', text: A_VEHICLE_GROUP }, { type: 'sm', variant: 'vehicleGroup', id: v.id, code: groups.pickup }],
+    bars: [{ type: 'lg', text: A_VEHICLE_GROUP }, { type: 'sm', variant: 'vehicleGroup', id: v.id, code: vehicleGroupCode(invoice, v, 'pickup') }],
     tables: [
       {
         kind: 'pickup',
@@ -130,14 +152,14 @@ function pickupBlock(v, groups) {
   };
 }
 
-function deliveryBlock(v, groups) {
+function deliveryBlock(v, groups, invoice) {
   return {
     key: `delivery:${v.id}`,
     kind: 'delivery',
     vehicle: v.id,
     seg: null,
     page: null,
-    bars: [{ type: 'lg', text: A_VEHICLE_GROUP }, { type: 'sm', variant: 'vehicleGroup', id: v.id, code: groups.delivery }],
+    bars: [{ type: 'lg', text: A_VEHICLE_GROUP }, { type: 'sm', variant: 'vehicleGroup', id: v.id, code: vehicleGroupCode(invoice, v, 'delivery') }],
     tables: [
       {
         kind: 'tiers',
@@ -147,6 +169,31 @@ function deliveryBlock(v, groups) {
         razemLabel: 'Doręczenie, za paczkę',
         razemQty: v.delivery.razemQty,
         razemValue: v.delivery.razemValue,
+      },
+    ],
+  };
+}
+
+// "Pojazdy (za dzień)": плашка + "Pojazd" id, шапка без подписи первой колонки,
+// "Cena jedn.(PLN)" без пробела, подпись "Doręczenie, za dzień", RAZEM — только сумма.
+function dailyBlock(v, lines, seg) {
+  const rows = lines.map(lineRow);
+  return {
+    key: `daily:${v.id}:${seg ?? 0}`,
+    kind: 'daily',
+    vehicle: v.id,
+    seg: seg ?? null,
+    page: null,
+    bars: [{ type: 'lg', text: A_DAILY }, { type: 'sm', variant: 'vehicle', id: v.id }],
+    tables: [
+      {
+        kind: 'daily',
+        nameHeader: '',
+        cenaHeader: CENA_TIGHT,
+        rows,
+        razemLabel: 'Doręczenie, za dzień',
+        razemQty: null,
+        razemValue: sumValue(rows),
       },
     ],
   };
@@ -203,9 +250,49 @@ function uslugiBlock(v, tablesSpec, seg) {
   };
 }
 
-function wynagrodzenieBlock(invoice) {
+// Строки Wynagrodzenie ogółem: ключ → [подпись, Paczki, Wartość]. Порядок —
+// из layout (как в PDF), иначе стандартный; "Doręczenie (za dzień)" печатается
+// только у фактур с оплатой за день (как у GLS: в других её нет).
+const WYN_DEFAULT_ORDER = ['doreczenie', 'doreczenieDzien', 'odbior', 'uslugi', 'bonusMalus', 'dodatkowePozycje', 'ooh'];
+function wynRow(key, s) {
+  const w = s.wynagrodzenie;
+  const qtyOr = (q, fallback) => (q ?? fallback);
+  switch (key) {
+    case 'doreczenie':
+      return { name: 'Doręczenie (za paczkę)', qty: qtyOr(w.doreczenieQty, s.deliveryGroup.razemQty), unitPrice: null, value: w.doreczenie };
+    case 'doreczenieDzien':
+      return { name: 'Doręczenie (za dzień)', qty: w.doreczenieDzienQty ?? 0, unitPrice: null, value: w.doreczenieDzien ?? 0 };
+    case 'odbior':
+      return { name: 'Odbiór (za paczkę)', qty: qtyOr(w.odbiorQty, s.pickupGroup.qty), unitPrice: null, value: w.odbior };
+    case 'uslugi':
+      return { name: 'Usługi', qty: null, unitPrice: null, value: w.uslugi };
+    case 'bonusMalus':
+      return { name: 'Bonus/Malus', qty: null, unitPrice: null, value: w.bonusMalus };
+    case 'dodatkowePozycje':
+      return { name: 'Dodatkowe pozycje', qty: null, unitPrice: null, value: w.dodatkowePozycje };
+    case 'ooh':
+      return { name: 'OOH', qty: null, unitPrice: null, value: w.ooh };
+    default:
+      return null;
+  }
+}
+
+function wynagrodzenieBlock(invoice, layoutRows = null) {
   const s = invoice.summary;
   const w = s.wynagrodzenie;
+  const daily = hasDaily(invoice) || (w.doreczenieDzien ?? 0) !== 0;
+  let order = Array.isArray(layoutRows) && layoutRows.length ? layoutRows.filter((k) => WYN_DEFAULT_ORDER.includes(k)) : WYN_DEFAULT_ORDER.filter((k) => k !== 'doreczenieDzien' || daily);
+  // за день появилось после правок, а в PDF строки не было — после доставки
+  if (daily && !order.includes('doreczenieDzien')) {
+    const at = order.indexOf('doreczenie');
+    order = order.slice(0, at + 1).concat('doreczenieDzien', order.slice(at + 1));
+  }
+  // строк, которых в PDF не было, не печатаем — если только после правок у них
+  // не появилась сумма (тогда в конец, чтобы RAZEM сходился с видимыми строками)
+  WYN_DEFAULT_ORDER.forEach((k) => {
+    const r = wynRow(k, s);
+    if (!order.includes(k) && r && (r.value !== 0 || (r.qty ?? 0) !== 0)) order.push(k);
+  });
   return {
     key: 'wynagrodzenie',
     kind: 'wynagrodzenie',
@@ -218,14 +305,7 @@ function wynagrodzenieBlock(invoice) {
         kind: 'wyn',
         nameHeader: 'Wynagrodzenie ogółem (PLN)',
         cenaHeader: null,
-        rows: [
-          { name: 'Doręczenie (za paczkę)', qty: s.deliveryGroup.razemQty, unitPrice: null, value: w.doreczenie },
-          { name: 'Odbiór (za paczkę)', qty: s.pickupGroup.qty, unitPrice: null, value: w.odbior },
-          { name: 'Usługi', qty: null, unitPrice: null, value: w.uslugi },
-          { name: 'Bonus/Malus', qty: null, unitPrice: null, value: w.bonusMalus },
-          { name: 'Dodatkowe pozycje', qty: null, unitPrice: null, value: w.dodatkowePozycje },
-          { name: 'OOH', qty: null, unitPrice: null, value: w.ooh },
-        ],
+        rows: order.map((k) => wynRow(k, s)).filter(Boolean),
         razemLabel: '',
         razemQty: null,
         razemValue: w.razem,
@@ -263,11 +343,14 @@ const KIND_RANK = {
   'overall-delivery': 1,
   pickup: 2,
   delivery: 3,
-  ooh: 4,
-  uslugi: 5,
-  wynagrodzenie: 6,
-  oplaty: 7,
+  daily: 4,
+  ooh: 5,
+  uslugi: 6,
+  wynagrodzenie: 7,
+  oplaty: 8,
 };
+
+const dailyLines = (v) => (Array.isArray(v.daily) ? v.daily : []);
 
 /** Порядок по умолчанию (без layout): как в образце 10082026.pdf. */
 function defaultBlocks(invoice, groups) {
@@ -275,10 +358,15 @@ function defaultBlocks(invoice, groups) {
   const virtual = invoice.vehicles.filter((v) => v.id === VIRTUAL_VEHICLE_ID);
   const uslugiVehicles = virtual.concat(real); // общий блок без номера — первым
   const out = [];
-  if (real.some(hasPickup)) out.push(overallPickupBlock(invoice, groups));
-  if (real.some(hasDelivery)) out.push(overallDeliveryBlock(invoice, groups));
-  real.filter(hasPickup).forEach((v) => out.push(pickupBlock(v, groups)));
-  real.filter(hasDelivery).forEach((v) => out.push(deliveryBlock(v, groups)));
+  groupCodes(invoice, 'pickup').forEach((code) => {
+    if (groupHas(invoice, 'pickup', code)) out.push(overallPickupBlock(invoice, groups, code));
+  });
+  groupCodes(invoice, 'delivery').forEach((code) => {
+    if (groupHas(invoice, 'delivery', code)) out.push(overallDeliveryBlock(invoice, groups, code));
+  });
+  real.filter(hasPickup).forEach((v) => out.push(pickupBlock(v, groups, invoice)));
+  real.filter(hasDelivery).forEach((v) => out.push(deliveryBlock(v, groups, invoice)));
+  uslugiVehicles.filter((v) => dailyLines(v).length).forEach((v) => out.push(dailyBlock(v, v.daily, null)));
   uslugiVehicles.filter((v) => v.ooh.length).forEach((v) => out.push(oohBlock(v, v.ooh, null)));
   uslugiVehicles.forEach((v) => {
     const spec = USLUGI_TABLE_ORDER.map((k) => [k, v[k]]);
@@ -316,21 +404,33 @@ function layoutBlocks(invoice, groups) {
   const seen = new Set(); // ключи блоков, уже построенных из layout
   const lastUslugiEntryOfVehicle = new Map();
   const lastOohEntryOfVehicle = new Map();
+  const lastDailyEntryOfVehicle = new Map();
   layout.forEach((e) => {
     if (e.kind === 'uslugi') lastUslugiEntryOfVehicle.set(e.vehicle, e);
     if (e.kind === 'ooh') lastOohEntryOfVehicle.set(e.vehicle, e);
+    if (e.kind === 'daily') lastDailyEntryOfVehicle.set(e.vehicle, e);
   });
 
   layout.forEach((e) => {
     let block = null;
     if (e.kind === 'overall') {
-      if (e.sub === 'pickup' && real.some(hasPickup)) block = overallPickupBlock(invoice, groups);
-      if (e.sub === 'delivery' && real.some(hasDelivery)) block = overallDeliveryBlock(invoice, groups);
+      // старый layout без кода — основная группа
+      const code = e.code || groups[e.sub];
+      if (e.sub === 'pickup' && groupHas(invoice, 'pickup', code)) block = overallPickupBlock(invoice, groups, code);
+      if (e.sub === 'delivery' && groupHas(invoice, 'delivery', code)) block = overallDeliveryBlock(invoice, groups, code);
     } else if (e.kind === 'pickup' || e.kind === 'delivery') {
       const v = byId.get(e.vehicle);
       if (v && v.id !== VIRTUAL_VEHICLE_ID) {
-        if (e.kind === 'pickup' && hasPickup(v)) block = pickupBlock(v, groups);
-        if (e.kind === 'delivery' && hasDelivery(v)) block = deliveryBlock(v, groups);
+        if (e.kind === 'pickup' && hasPickup(v)) block = pickupBlock(v, groups, invoice);
+        if (e.kind === 'delivery' && hasDelivery(v)) block = deliveryBlock(v, groups, invoice);
+      }
+    } else if (e.kind === 'daily') {
+      const v = byId.get(e.vehicle);
+      if (v) {
+        const groupsBySeg = segOf(dailyLines(v));
+        let lines = groupsBySeg.get(e.seg) || [];
+        if (lastDailyEntryOfVehicle.get(v.id) === e) lines = lines.concat(groupsBySeg.get(null) || []);
+        if (lines.length) block = dailyBlock(v, lines, e.seg);
       }
     } else if (e.kind === 'ooh') {
       const v = byId.get(e.vehicle);
@@ -356,7 +456,7 @@ function layoutBlocks(invoice, groups) {
         if (spec.some(([, lines]) => lines.length)) block = uslugiBlock(v, spec, e.seg);
       }
     } else if (e.kind === 'wynagrodzenie') {
-      block = wynagrodzenieBlock(invoice);
+      block = wynagrodzenieBlock(invoice, e.rows);
     } else if (e.kind === 'oplaty') {
       block = oplatyBlock(invoice);
     }
@@ -372,11 +472,21 @@ function layoutBlocks(invoice, groups) {
 
   // --- блоки, которых в layout не было (новая машина / строки у машины без блока)
   const extras = [];
-  if (!seen.has('overall-pickup') && real.some(hasPickup)) extras.push(overallPickupBlock(invoice, groups));
-  if (!seen.has('overall-delivery') && real.some(hasDelivery)) extras.push(overallDeliveryBlock(invoice, groups));
+  groupCodes(invoice, 'pickup').forEach((code) => {
+    if (!seen.has(overallKey('pickup', code, groups)) && groupHas(invoice, 'pickup', code)) extras.push(overallPickupBlock(invoice, groups, code));
+  });
+  groupCodes(invoice, 'delivery').forEach((code) => {
+    if (!seen.has(overallKey('delivery', code, groups)) && groupHas(invoice, 'delivery', code)) extras.push(overallDeliveryBlock(invoice, groups, code));
+  });
   real.forEach((v) => {
-    if (hasPickup(v) && !seen.has(`pickup:${v.id}`)) extras.push(pickupBlock(v, groups));
-    if (hasDelivery(v) && !seen.has(`delivery:${v.id}`)) extras.push(deliveryBlock(v, groups));
+    if (hasPickup(v) && !seen.has(`pickup:${v.id}`)) extras.push(pickupBlock(v, groups, invoice));
+    if (hasDelivery(v) && !seen.has(`delivery:${v.id}`)) extras.push(deliveryBlock(v, groups, invoice));
+  });
+  invoice.vehicles.forEach((v) => {
+    // за день: строки без seg у машины без такого блока в layout, либо с seg, которого нет
+    const knownDaily = (l) => l.seg != null && layout.some((e) => e.kind === 'daily' && e.vehicle === v.id && e.seg === l.seg);
+    const dLines = lastDailyEntryOfVehicle.has(v.id) ? dailyLines(v).filter((l) => l.seg != null && !knownDaily(l)) : dailyLines(v).filter((l) => !knownDaily(l));
+    if (dLines.length) extras.push(dailyBlock(v, dLines, null));
   });
   invoice.vehicles.forEach((v) => {
     if (!lastOohEntryOfVehicle.has(v.id)) {

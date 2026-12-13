@@ -28,26 +28,68 @@ export function realVehicles(invoice) {
   return invoice.vehicles.filter((v) => v.id !== VIRTUAL_VEHICLE_ID);
 }
 
+// НЕСКОЛЬКО ГРУПП В ОДНОЙ ФАКТУРЕ (Listopad 2026): доставка у большинства
+// машин шла под .../000010 (три тира), а у двух машин — под .../000016 с
+// одной строкой «Ponad 0» по своей ставке. Поэтому у машины есть свой код
+// группы (v.deliveryGroup / v.pickupGroup, дословно из PDF). Нет кода (фикстура,
+// машина без блока, старые сохранённые invoice) — машина в ОСНОВНОЙ группе
+// invoice.groups.delivery / .pickup. Тиры, ставки, сводки и панель ставок
+// считаются ПО ГРУППАМ: ставки одной группы никогда не трогают другую.
+
+/** Код группы машины ('delivery' | 'pickup'): свой код или основной код фактуры. */
+export function vehicleGroupCode(invoice, v, kind) {
+  const own = kind === 'pickup' ? v.pickupGroup : v.deliveryGroup;
+  return own || (invoice.groups || {})[kind] || DEFAULT_GROUP_CODES[kind];
+}
+
+/** Коды групп ('delivery' | 'pickup') по порядку: основная первой, дальше — как у машин. */
+export function groupCodes(invoice, kind) {
+  const main = (invoice.groups || {})[kind] || DEFAULT_GROUP_CODES[kind];
+  const out = [main];
+  invoice.vehicles.forEach((v) => {
+    const c = vehicleGroupCode(invoice, v, kind);
+    if (!out.includes(c)) out.push(c);
+  });
+  return out;
+}
+
+/** Машины группы: code не задан — основная группа. */
+export function vehiclesOfGroup(invoice, kind, code) {
+  const c = code || (invoice.groups || {})[kind] || DEFAULT_GROUP_CODES[kind];
+  return invoice.vehicles.filter((v) => vehicleGroupCode(invoice, v, kind) === c);
+}
+
 /**
  * Шаблон тиров доставки ТЕКУЩЕЙ фактуры: {labels, rates} — из первой
- * реальной машины, у которой есть тиры. Число тиров любое (2, 3, 4…),
- * названия/ставки дословно из PDF. Константы выше — только если в фактуре
- * нет ни одной машины с тирами.
+ * реальной машины группы (по умолчанию основной), у которой есть тиры.
+ * Число тиров любое (2, 3, 4…), названия/ставки дословно из PDF. Константы
+ * выше — только если в фактуре нет ни одной машины с тирами.
  */
-export function getTierTemplate(invoice) {
-  const v = realVehicles(invoice).find((x) => x.delivery && x.delivery.tiers && x.delivery.tiers.length > 0)
-    || invoice.vehicles.find((x) => x.delivery && x.delivery.tiers && x.delivery.tiers.length > 0);
+export function getTierTemplate(invoice, code) {
+  const hasTiers = (x) => x.delivery && x.delivery.tiers && x.delivery.tiers.length > 0;
+  const inGroup = vehiclesOfGroup(invoice, 'delivery', code);
+  const v = inGroup.find((x) => x.id !== VIRTUAL_VEHICLE_ID && hasTiers(x))
+    || inGroup.find(hasTiers)
+    || (code ? null : realVehicles(invoice).find(hasTiers) || invoice.vehicles.find(hasTiers));
   if (v) {
     return { labels: v.delivery.tiers.map((t) => t.label), rates: v.delivery.tiers.map((t) => t.rate) };
   }
   return { labels: DELIVERY_TIER_LABELS.slice(), rates: DELIVERY_TIER_RATES.slice() };
 }
 
-/** Шаблон pickup ТЕКУЩЕЙ фактуры: {label, rate} — из первой реальной машины. */
-export function getPickupTemplate(invoice) {
-  const v = realVehicles(invoice).find((x) => x.pickup) || invoice.vehicles.find((x) => x.pickup);
+/** Шаблон pickup ТЕКУЩЕЙ фактуры: {label, rate} — из первой реальной машины группы. */
+export function getPickupTemplate(invoice, code) {
+  const inGroup = vehiclesOfGroup(invoice, 'pickup', code);
+  const v = inGroup.find((x) => x.id !== VIRTUAL_VEHICLE_ID && x.pickup)
+    || inGroup.find((x) => x.pickup)
+    || (code ? null : realVehicles(invoice).find((x) => x.pickup) || invoice.vehicles.find((x) => x.pickup));
   if (v) return { label: v.pickup.label, rate: v.pickup.rate };
   return { label: PICKUP_LABEL, rate: PICKUP_RATE };
+}
+
+/** Есть ли в фактуре оплата «за день» (блок "Pojazdy (za dzień)"). */
+export function hasDaily(invoice) {
+  return invoice.vehicles.some((v) => Array.isArray(v.daily) && v.daily.length > 0);
 }
 
 // Коды "Grupa pojazdów" (SAP-номер контракта/группы) — печатаются в PDF над
@@ -116,7 +158,9 @@ function createDeliveryTiers(qtys = [], rates = DELIVERY_TIER_RATES, labels = DE
  * [qty по каждому тиру] группы доставки, число тиров = длине deliveryRates/
  * deliveryLabels (любое). ooh/surcharges/bonusMalus/extra — массивы опций
  * createLine(). pickupLabel — подпись строки pickup ("Ponad 0" в образцах,
- * но читается из PDF).
+ * но читается из PDF). deliveryGroup/pickupGroup — код "Grupa pojazdów" блока
+ * машины, если он не основной (см. vehicleGroupCode). daily — строки блока
+ * "Pojazdy (za dzień)" (оплата за день: "Dni" × ставка), как ooh.
  */
 export function createVehicle({
   id,
@@ -126,12 +170,15 @@ export function createVehicle({
   pickupQty = 0,
   pickupRate = PICKUP_RATE,
   pickupLabel = PICKUP_LABEL,
+  deliveryGroup,
+  pickupGroup,
+  daily = [],
   ooh = [],
   surcharges = [],
   bonusMalus = [],
   extra = [],
 } = {}) {
-  return {
+  const v = {
     id,
     delivery: {
       tiers: createDeliveryTiers(deliveryQtys, deliveryRates, deliveryLabels),
@@ -139,11 +186,15 @@ export function createVehicle({
       razemValue: 0, // считает recalc()
     },
     pickup: createPickup({ qty: pickupQty, rate: pickupRate, label: pickupLabel }),
+    daily: daily.map(createLine),
     ooh: ooh.map(createLine),
     surcharges: surcharges.map(createLine),
     bonusMalus: bonusMalus.map(createLine),
     extra: extra.map(createLine),
   };
+  if (deliveryGroup) v.deliveryGroup = deliveryGroup;
+  if (pickupGroup) v.pickupGroup = pickupGroup;
+  return v;
 }
 
 /**

@@ -188,6 +188,16 @@ tr.recon-fail td {
   flex-wrap: wrap;
   gap: 16px;
 }
+/* несколько групп — по строке на группу */
+.rates-row + .rates-row {
+  margin-top: 10px;
+}
+.rates-group {
+  align-self: center;
+  min-width: 170px;
+  font-size: 12px;
+  font-weight: 600;
+}
 .rate-field {
   display: flex;
   align-items: center;
@@ -225,10 +235,10 @@ tr.recon-fail td {
   border-radius: 4px;
 }
 
-/* верхние сводки 000004 / 000010 */
+/* верхние сводки — по карточке на группу (их может быть 2, 3 и больше) */
 .top-summary {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
   gap: 14px;
   padding: 0;
   background: none;

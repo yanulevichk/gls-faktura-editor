@@ -6,15 +6,18 @@
 // «выплата = база × процент») тестируется отдельно, без браузера.
 
 /**
- * База скрута (машины) — сумма тех же 6 позиций, что recalc.js суммирует по
- * всем машинам в invoice.summary.wynagrodzenie (doreczenie/odbior/uslugi/
- * bonusMalus/dodatkowePozycje/ooh), но для ОДНОЙ машины. Поэтому сумма баз
+ * База скрута (машины) — сумма тех же позиций, что recalc.js суммирует по
+ * всем машинам в invoice.summary.wynagrodzenie (doreczenie/doreczenieDzien/
+ * odbior/uslugi/bonusMalus/dodatkowePozycje/ooh), но для ОДНОЙ машины. Поэтому сумма баз
  * всех машин всегда равна invoice.summary.wynagrodzenie.razem — это и есть
  * контрольная строка в UI.
  */
+// dzien — оплата «за день» (блок "Pojazdy (za dzień)", Listopad 2026); у машин
+// без такого блока 0, и в UI строка показывается только когда не 0.
 export function vehicleBreakdown(vehicle) {
   return {
     doreczenie: vehicle.delivery.razemValue,
+    dzien: vehicle.dailyRazem || 0,
     odbior: vehicle.pickup.value,
     uslugi: vehicle.surchargesRazem,
     bonusMalus: vehicle.bonusMalusRazem,
@@ -23,10 +26,10 @@ export function vehicleBreakdown(vehicle) {
   };
 }
 
-const BREAKDOWN_KEYS = ['doreczenie', 'odbior', 'uslugi', 'bonusMalus', 'dodatkowe', 'ooh'];
+const BREAKDOWN_KEYS = ['doreczenie', 'dzien', 'odbior', 'uslugi', 'bonusMalus', 'dodatkowe', 'ooh'];
 
 export function sumBreakdowns(breakdowns) {
-  const acc = { doreczenie: 0, odbior: 0, uslugi: 0, bonusMalus: 0, dodatkowe: 0, ooh: 0 };
+  const acc = { doreczenie: 0, dzien: 0, odbior: 0, uslugi: 0, bonusMalus: 0, dodatkowe: 0, ooh: 0 };
   for (const b of breakdowns) {
     for (const key of BREAKDOWN_KEYS) acc[key] += b[key];
   }
@@ -37,7 +40,7 @@ export function breakdownTotal(b) {
   return BREAKDOWN_KEYS.reduce((s, key) => s + b[key], 0);
 }
 
-/** База машины = сумма её 6 позиций (см. vehicleBreakdown). */
+/** База машины = сумма её позиций (см. vehicleBreakdown). */
 export function vehicleBase(vehicle) {
   return breakdownTotal(vehicleBreakdown(vehicle));
 }

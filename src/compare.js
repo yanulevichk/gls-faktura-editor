@@ -22,6 +22,7 @@ import { VIRTUAL_VEHICLE_ID } from './model.js';
 const TABLE_TITLES = {
   pickup: 'Odbiór',
   tiers: 'Doręczenie',
+  daily: 'Doręczenie, za dzień',
   ooh: 'OOH',
   surcharges: USLUGI_TABLE_LABELS.surcharges,
   bonusMalus: USLUGI_TABLE_LABELS.bonusMalus,
@@ -35,6 +36,7 @@ const BLOCK_TITLES = {
   'overall-delivery': 'Łączny przegląd — Doręczenie',
   pickup: 'Odbiór',
   delivery: 'Doręczenie',
+  daily: 'Pojazdy (za dzień)',
   ooh: 'OOH',
   uslugi: 'Usługi pojazdów',
   wynagrodzenie: 'Wynagrodzenie ogółem',
@@ -234,7 +236,9 @@ function vehicleLabel(id) {
 
 function blockTitle(b) {
   const base = BLOCK_TITLES[b.kind] || b.kind;
-  return b.vehicle != null ? `${base} — ${vehicleLabel(b.vehicle)}` : base;
+  if (b.vehicle != null) return `${base} — ${vehicleLabel(b.vehicle)}`;
+  // сводок одного типа может быть несколько (по группе) — подписываем группой
+  return b.groupCode ? `${base} — grupa ${b.groupCode}` : base;
 }
 
 const STATUS_TEXT = {

@@ -550,6 +550,156 @@ test('ai/ops setTierLabels: число порогов = числу тиров ф
   assert.deepEqual(od.tables[0].rows.map((x) => x.name), ['Do 2000', '2000-3000', '3000-5000', 'Powyżej 5000']);
 });
 
+// ---------------------------------------------------------------------------
+// НЕСКОЛЬКО ГРУПП + ОПЛАТА ЗА ДЕНЬ (как в LPL Listopad 2026, но на своих данных):
+// доставка основной группы X/000010 — 2 тира; группа X/000016 — одна строка
+// «Ponad 0» по 5,20 у машины B1; у B1 же блок "Pojazdy (za dzień)" 2 дня × 250,00;
+// в Wynagrodzenie ogółem — строка "Doręczenie (za dzień)" между доставкой и отбором.
+
+const HDR_DAILY = ['Ilość', 'Cena jedn.(PLN)', 'Wartość (PLN)'];
+const A_OVR = 'Łączny przegląd dla wszystkich grup pojazdów (za paczkę)';
+const A_VEH = 'Pojazdy z grupy pojazdów (za paczkę)';
+
+function multiGroupTokens({ unknownBlock = false } = {}) {
+  const t = [];
+  t.push('Specyfikacja miesięczna Grudzień 2026', 'Data wydruku', '05.01.2027', 'Nazwa dostawcy', 'TEST', 'Nr dostawcy', '1', 'Nr kontraktu', '2');
+  t.push(A_OVR, 'Grupa pojazdów', 'X/000004', ...HDR_STD, 'Ponad 0', '10', '1,30', '13,00', 'Odbiór, za paczkę', 'RAZEM:', '10', '13,00');
+  t.push(A_OVR, 'Grupa pojazdów', 'X/000010', ...HDR_STD, 'Do 100', '100', '6,00', '600,00', 'Ponad 100', '20', '5,00', '100,00', 'Doręczenie, za paczkę', 'RAZEM:', '120', '700,00');
+  t.push(A_OVR, 'Grupa pojazdów', 'X/000016', ...HDR_STD, 'Ponad 0', '30', '5,20', '156,00', 'Doręczenie, za paczkę', 'RAZEM:', '30', '156,00');
+  t.push(A_VEH, 'Pojazd', '7', 'Grupa pojazdów', 'X/000004', ...HDR_STD, 'Ponad 0', '10', '1,30', '13,00', 'Odbiór, za paczkę', 'RAZEM:', '10', '13,00');
+  t.push(A_VEH, 'Pojazd', '7', 'Grupa pojazdów', 'X/000010', ...HDR_STD, 'Do 100', '100', '6,00', '600,00', 'Ponad 100', '20', '5,00', '100,00', 'Doręczenie, za paczkę', 'RAZEM:', '120', '700,00');
+  t.push(A_VEH, 'Pojazd', 'B1', 'Grupa pojazdów', 'X/000016', ...HDR_STD, 'Ponad 0', '30', '5,20', '156,00', 'Doręczenie, za paczkę', 'RAZEM:', '30', '156,00');
+  t.push('Pojazdy (za dzień)', 'Pojazd', 'B1', ...HDR_DAILY, 'Dni', '2', '250,00', '500,00', 'Doręczenie, za dzień', 'RAZEM:', '500,00');
+  if (unknownBlock) {
+    // новый вид оплаты, которого программа не знает
+    t.push('Pojazdy (za godzinę)', 'Pojazd', '7', ...HDR_DAILY, 'Godziny', '3', '40,00', '120,00', 'Doręczenie, za godzinę', 'RAZEM:', '120,00');
+  }
+  t.push('Wynagrodzenie ogółem (PLN)', 'Paczki (ilość)', 'Wynagrodzenie - razem');
+  t.push('Doręczenie (za paczkę)', '150', '856,00', 'Doręczenie (za dzień)', '30', '500,00');
+  if (unknownBlock) t.push('Doręczenie (za godzinę)', '0', '120,00');
+  t.push('Odbiór (za paczkę)', '10', '13,00', 'Usługi', '0,00', 'Bonus/Malus', '0,00', 'Dodatkowe pozycje', '0,00', 'OOH', '0,00');
+  t.push('RAZEM:', unknownBlock ? '1 489,00' : '1 369,00');
+  t.push('Opłaty', ...HDR_FEES, 'NP_X', 'Opis X', '1', '10,00', '10,00', 'RAZEM:', '10,00');
+  return t;
+}
+
+function parseMulti(opts) {
+  const report = parseTokens(multiGroupTokens(opts));
+  recalc(report.invoice);
+  return report;
+}
+
+test('несколько групп: вторая группа доставки X/000016 — не ошибка, у B1 свой код и свой единственный тир; сводки по группам', () => {
+  const { invoice: inv, warnings, printed } = parseMulti();
+  assert.deepEqual(warnings, []);
+  assert.equal(inv.groups.delivery, 'X/000010');
+  const b1 = inv.vehicles.find((v) => v.id === 'B1');
+  assert.equal(b1.deliveryGroup, 'X/000016');
+  assert.deepEqual(b1.delivery.tiers.map((t) => [t.label, t.qty, t.rate]), [['Ponad 0', 30, 520]]);
+  assert.deepEqual(inv.summary.deliveryGroups.map((g) => [g.code, g.razemQty, g.razemValue]), [
+    ['X/000010', 120, 70000],
+    ['X/000016', 30, 15600],
+  ]);
+  // основная сводка — только своя группа (тир «Ponad 0» второй группы не подмешан в «Do 100»)
+  assert.deepEqual(inv.summary.deliveryGroup.tiers.map((t) => t.qty), [100, 20]);
+  assert.deepEqual(Object.keys(printed.deliveryGroups), ['X/000010', 'X/000016']);
+  assert.deepEqual(reconcile(inv, printed).filter((r) => !r.ok), []);
+});
+
+test('оплата за день: блок "Pojazdy (za dzień)" → v.daily, строка "Doręczenie (za dzień)" в итоге, RAZEM сходится, зарплата учитывает', () => {
+  const { invoice: inv } = parseMulti();
+  const b1 = inv.vehicles.find((v) => v.id === 'B1');
+  assert.deepEqual(b1.daily.map((l) => [l.name, l.qty, l.unitPrice, l.value]), [['Dni', 2, 25000, 50000]]);
+  const w = inv.summary.wynagrodzenie;
+  assert.equal(w.doreczenieDzien, 50000);
+  assert.equal(w.doreczenieDzienQty, 30);
+  assert.equal(w.doreczenieQty, 150);
+  assert.equal(w.razem, 136900);
+  assert.equal(inv.vehicles.reduce((s, v) => s + vehicleBase(v), 0), w.razem);
+  const row = buildCourierRows(inv.vehicles, [], new Map()).find((r) => r.groupId === 'B1');
+  assert.equal(row.breakdown.dzien, 50000);
+});
+
+test('печать: две сводки доставки со своими кодами, блок за день после доставки, строки итога в порядке PDF', () => {
+  const { invoice: inv } = parseMulti();
+  const blocks = buildPrintModel(inv).blocks;
+  assert.deepEqual(blocks.map((b) => b.key), [
+    'overall-pickup',
+    'overall-delivery',
+    'overall-delivery:X/000016',
+    'pickup:7',
+    'delivery:7',
+    'delivery:B1',
+    `daily:B1:${inv.layout.find((e) => e.kind === 'daily').seg}`,
+    'wynagrodzenie',
+    'oplaty',
+  ]);
+  assert.equal(blocks.find((b) => b.key === 'delivery:B1').bars[1].code, 'X/000016');
+  const wyn = blocks.find((b) => b.kind === 'wynagrodzenie').tables[0].rows;
+  assert.deepEqual(wyn.slice(0, 3).map((r) => [r.name, r.qty, r.value]), [
+    ['Doręczenie (za paczkę)', 150, 85600],
+    ['Doręczenie (za dzień)', 30, 50000],
+    ['Odbiór (za paczkę)', 10, 1300],
+  ]);
+  const { pages } = paginate(buildPrintModel(inv));
+  assert.ok(pages.length >= 1);
+});
+
+test('ставки по группам: setRates без group меняет только основную группу; group="16" — только B1 (1 ставка)', () => {
+  const { invoice: inv } = parseMulti();
+  const b1 = inv.vehicles.find((v) => v.id === 'B1');
+  const v7 = inv.vehicles.find((v) => v.id === '7');
+  assert.equal(resolveOp(inv, { op: 'setRates', rates: [6.5] }).ok, false, 'основная группа — 2 тира');
+  applyResolved([resolveOp(inv, { op: 'setRates', rates: [6.5, 5.5] })]);
+  assert.deepEqual(v7.delivery.tiers.map((t) => t.rate), [650, 550]);
+  assert.deepEqual(b1.delivery.tiers.map((t) => t.rate), [520], 'вторая группа не тронута');
+  const r = resolveOp(inv, { op: 'setRates', group: '16', rates: [6] });
+  assert.equal(r.ok, true);
+  applyResolved([r]);
+  assert.deepEqual(b1.delivery.tiers.map((t) => t.rate), [600]);
+  assert.deepEqual(v7.delivery.tiers.map((t) => t.rate), [650, 550]);
+  assert.equal(resolveOp(inv, { op: 'setRates', group: '99', rates: [6] }).ok, false);
+  // правка строки "за день" через ИИ
+  const d = resolveOp(inv, { op: 'setField', vehicle: 'B1', block: 'daily', match: 'Dni', field: 'qty', value: 3 });
+  assert.equal(d.ok, true);
+  applyResolved([d]);
+  recalc(inv);
+  assert.equal(inv.summary.wynagrodzenie.doreczenieDzien, 75000);
+  const ctx = buildInvoiceContext(inv);
+  assert.ok(ctx.includes('X/000016') && ctx.includes('Pojazdy (za dzień)'), ctx);
+});
+
+test('неизвестный вид блока ("Pojazdy (za godzinę)") и новая строка итога: понятные предупреждения, остальное разобрано, RAZEM в сверке красный', () => {
+  const { invoice: inv, warnings, printed } = parseMulti({ unknownBlock: true });
+  const doc = warnings.filter((w) => w.section === 'document');
+  assert.equal(doc.length, 1);
+  assert.match(doc[0].message, /новый вид блока «Pojazdy \(za godzinę\)»/);
+  assert.ok(warnings.some((w) => w.section === 'Wynagrodzenie ogółem' && w.message.includes('Doręczenie (za godzinę)')));
+  // блоки после неизвестного — на месте
+  assert.equal(printed.oplaty.razem, 1000);
+  assert.equal(inv.summary.wynagrodzenie.doreczenieDzien, 50000);
+  const bad = reconcile(inv, printed).filter((r) => !r.ok).map((r) => r.label);
+  assert.deepEqual(bad, ['Wynagrodzenie ogółem — RAZEM']);
+});
+
+test('строка "OOH" внутри Wynagrodzenie ogółem не принимается за блок OOH (раньше получалась машина "3 605,48")', () => {
+  const t = multiGroupTokens();
+  const { invoice: inv } = parseTokens(t);
+  assert.ok(inv.vehicles.every((v) => !/,/.test(v.id)), inv.vehicles.map((v) => v.id).join(', '));
+});
+
+test('старая сохранённая фактура без daily/deliveryGroups (sessionStorage прошлой версии) — recalc и печать работают', () => {
+  const inv = createInvoice({
+    vehicles: [createVehicle({ id: '1', deliveryQtys: [5, 0, 0], pickupQty: 2 })],
+  });
+  delete inv.vehicles[0].daily;
+  recalc(inv);
+  assert.deepEqual(inv.vehicles[0].daily, []);
+  assert.equal(inv.summary.wynagrodzenie.doreczenieDzien, 0);
+  const wyn = buildPrintModel(inv).blocks.find((b) => b.kind === 'wynagrodzenie').tables[0].rows.map((r) => r.name);
+  assert.ok(!wyn.includes('Doręczenie (za dzień)'), 'строки за день у фактуры без оплаты за день нет');
+});
+
 let failed = 0;
 for (const { name, fn } of tests) {
   try {

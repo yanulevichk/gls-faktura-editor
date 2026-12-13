@@ -10,7 +10,17 @@
 // подтверждение — Enter или потеря фокуса (blur). Так перерисовка не
 // происходит на каждый нажатый символ и не сбивает курсор во время ввода.
 
-import { createLine, getTierTemplate, getPickupTemplate, realVehicles, VIRTUAL_VEHICLE_ID } from './model.js';
+import {
+  createLine,
+  getTierTemplate,
+  getPickupTemplate,
+  realVehicles,
+  groupCodes,
+  vehiclesOfGroup,
+  vehicleGroupCode,
+  hasDaily,
+  VIRTUAL_VEHICLE_ID,
+} from './model.js';
 import { recalc } from './recalc.js';
 import { formatPLN, parsePLN, formatInt, parseIntPL } from './format.js';
 import { buildSampleInvoice } from './fixtures/sample-invoice.js';
@@ -21,20 +31,28 @@ import { askClaudeForOps, parseOpsResponse } from './ai/anthropic-client.js';
 import { resolveOps, applyResolved } from './ai/ops.js';
 import { applyTierLabels, parseThresholds } from './tiers.js';
 
-// Названия/число тиров доставки НЕ фиксированы — у разных фактур разные
-// пороги и даже разное число тиров. Берём шаблон из ТЕКУЩЕЙ invoice
-// (model.js/getTierTemplate) при каждом render(), не один раз при загрузке
-// модуля, иначе панель не обновится при загрузке другой PDF.
-function getTierLabels(inv) {
-  return getTierTemplate(inv).labels;
-}
-
-// Текущие ставки И пороги (панель «Ставки и пороги») — из шаблона фактуры:
-// число тиров любое, названия порогов («Poniżej 4600» и т.п.) редактируются
-// так же, как ставки, и применяются ко всем машинам сразу.
+// Текущие ставки И пороги (панель «Ставки и пороги») — из шаблона фактуры,
+// ПО КАЖДОЙ ГРУППЕ: число тиров любое, названия порогов («Poniżej 4600» и
+// т.п.) редактируются так же, как ставки, и применяются ко всем машинам своей
+// группы. Групп одного типа может быть несколько (Listopad 2026: доставка
+// .../000010 с тремя тирами и .../000016 с одной строкой «Ponad 0») — ставки
+// одной группы другую не трогают. Берём из ТЕКУЩЕЙ invoice при каждой загрузке.
 function ratesFromInvoice(inv) {
-  const tpl = getTierTemplate(inv);
-  return { tiers: tpl.rates.slice(), labels: tpl.labels.slice(), pickup: getPickupTemplate(inv).rate };
+  const main = (kind) => inv.groups[kind];
+  return {
+    delivery: groupCodes(inv, 'delivery')
+      .filter((code) => code === main('delivery') || vehiclesOfGroup(inv, 'delivery', code).length)
+      .map((code) => {
+        const tpl = getTierTemplate(inv, code === main('delivery') ? undefined : code);
+        return { code, tiers: tpl.rates.slice(), labels: tpl.labels.slice() };
+      }),
+    pickup: groupCodes(inv, 'pickup')
+      .filter((code) => code === main('pickup') || vehiclesOfGroup(inv, 'pickup', code).length)
+      .map((code) => {
+        const tpl = getPickupTemplate(inv, code === main('pickup') ? undefined : code);
+        return { code, label: tpl.label, rate: tpl.rate };
+      }),
+  };
 }
 
 // Номер группы для подписей ("grupa 000017") — короткий суффикс кода
@@ -309,7 +327,7 @@ function renderLineBlock(title, lines, razemValue, { addLabel = 'Новая по
 
 function renderDeliveryBlock(vehicle) {
   const section = el('div', { className: 'block' });
-  section.appendChild(text('h4', `Doręczenie (grupa ${groupNo(invoice.groups.delivery)})`));
+  section.appendChild(text('h4', `Doręczenie (grupa ${groupNo(vehicleGroupCode(invoice, vehicle, 'delivery'))})`));
 
   const table = el('table');
   table.appendChild(headerRow(['Próg', 'Ilość', 'Stawka', 'Wartość']));
@@ -345,7 +363,7 @@ function renderDeliveryBlock(vehicle) {
 
 function renderPickupBlock(vehicle) {
   const section = el('div', { className: 'block' });
-  section.appendChild(text('h4', `Odbiór (grupa ${groupNo(invoice.groups.pickup)})`));
+  section.appendChild(text('h4', `Odbiór (grupa ${groupNo(vehicleGroupCode(invoice, vehicle, 'pickup'))})`));
 
   const table = el('table');
   table.appendChild(headerRow(['Nazwa', 'Ilość', 'Stawka', 'Wartość']));
@@ -378,6 +396,10 @@ function renderVehicle(vehicle) {
   const grid = el('div', { className: 'vehicle-grid' });
   grid.appendChild(renderDeliveryBlock(vehicle));
   grid.appendChild(renderPickupBlock(vehicle));
+  // оплата «за день» — только у фактур, где такой блок есть (иначе лишний шум)
+  if (hasDaily(invoice) || hasDaily(originalInvoiceSnapshot)) {
+    grid.appendChild(renderLineBlock('Pojazdy (za dzień)', vehicle.daily, vehicle.dailyRazem, { addLabel: 'Dni' }));
+  }
   grid.appendChild(renderLineBlock('OOH', vehicle.ooh, vehicle.oohRazem, { addLabel: 'Новая позиция OOH' }));
   grid.appendChild(
     renderLineBlock('Usługi (Dopłaty)', vehicle.surcharges, vehicle.surchargesRazem, { addLabel: 'Новая доплата' })
@@ -394,96 +416,114 @@ function renderVehicle(vehicle) {
 
 // --- верхние сводки, панель ставок, итог -----------------------------------
 
+// Сводки — по карточке на КАЖДУЮ группу (в фактуре их может быть несколько
+// одного типа); группа без единой paczki не показывается (кроме основной).
 function renderTopSummary(inv) {
   const section = el('section', { className: 'top-summary' });
-  const g4 = inv.summary.pickupGroup;
-  const g10 = inv.summary.deliveryGroup;
+  const show = (kind, g, qty) => g.code === inv.groups[kind] || qty !== 0;
 
-  const card4 = el('div', { className: 'summary-card' });
-  card4.appendChild(text('h3', `Łączny przegląd — grupa ${groupNo(inv.groups.pickup)} (Odbiór)`));
-  card4.appendChild(text('p', `Ilość: ${formatInt(g4.qty)} szt.   •   Wartość: ${formatPLN(g4.value)}`));
-
-  const card10 = el('div', { className: 'summary-card' });
-  card10.appendChild(text('h3', `Łączny przegląd — grupa ${groupNo(inv.groups.delivery)} (Doręczenie)`));
-  const table = el('table');
-  table.appendChild(headerRow(['Próg', 'Ilość', 'Wartość']));
-  const tbody = el('tbody');
-  const tierLabels = getTierLabels(inv);
-  g10.tiers.forEach((t, i) => {
-    const tr = el('tr');
-    tr.appendChild(text('td', tierLabels[i]));
-    tr.appendChild(readonlyCell(t.qty, 'int'));
-    tr.appendChild(readonlyCell(t.value, 'money'));
-    tbody.appendChild(tr);
+  (inv.summary.pickupGroups || []).forEach((g) => {
+    if (!show('pickup', g, g.qty)) return;
+    const card = el('div', { className: 'summary-card' });
+    card.appendChild(text('h3', `Łączny przegląd — grupa ${groupNo(g.code)} (Odbiór)`));
+    card.appendChild(text('p', `Ilość: ${formatInt(g.qty)} szt.   •   Wartość: ${formatPLN(g.value)}`));
+    section.appendChild(card);
   });
-  const trTotal = el('tr', { className: 'razem-row' });
-  trTotal.appendChild(text('td', 'RAZEM'));
-  trTotal.appendChild(readonlyCell(g10.razemQty, 'int'));
-  trTotal.appendChild(readonlyCell(g10.razemValue, 'money'));
-  tbody.appendChild(trTotal);
-  table.appendChild(tbody);
-  card10.appendChild(table);
 
-  section.appendChild(card4);
-  section.appendChild(card10);
+  (inv.summary.deliveryGroups || []).forEach((g) => {
+    if (!show('delivery', g, g.razemQty)) return;
+    const card = el('div', { className: 'summary-card' });
+    card.appendChild(text('h3', `Łączny przegląd — grupa ${groupNo(g.code)} (Doręczenie)`));
+    const table = el('table');
+    table.appendChild(headerRow(['Próg', 'Ilość', 'Wartość']));
+    const tbody = el('tbody');
+    const tierLabels = getTierTemplate(inv, g.code === inv.groups.delivery ? undefined : g.code).labels;
+    g.tiers.forEach((t, i) => {
+      const tr = el('tr');
+      tr.appendChild(text('td', tierLabels[i] ?? t.label));
+      tr.appendChild(readonlyCell(t.qty, 'int'));
+      tr.appendChild(readonlyCell(t.value, 'money'));
+      tbody.appendChild(tr);
+    });
+    const trTotal = el('tr', { className: 'razem-row' });
+    trTotal.appendChild(text('td', 'RAZEM'));
+    trTotal.appendChild(readonlyCell(g.razemQty, 'int'));
+    trTotal.appendChild(readonlyCell(g.razemValue, 'money'));
+    tbody.appendChild(trTotal);
+    table.appendChild(tbody);
+    card.appendChild(table);
+    section.appendChild(card);
+  });
+
   return section;
 }
 
 function renderRatesPanel() {
   const section = el('section', { className: 'rates-panel' });
-  section.appendChild(text('h3', 'Ставки и пороги (для всех машин)'));
-  const row = el('div', { className: 'rates-row' });
+  const multi = rates.delivery.length > 1 || rates.pickup.length > 1;
+  section.appendChild(text('h3', multi ? 'Ставки и пороги (по группам)' : 'Ставки и пороги (для всех машин)'));
 
   // Каждый тир: [порог (текст, как в PDF: «Poniżej 4600»)] [ставка zł].
   // Порог — такой же редактируемый параметр, как ставка: применяется ко всем
-  // машинам и уходит в печать/сравнение (названия тиров нигде не захардкожены).
-  rates.tiers.forEach((rate, i) => {
-    const field = el('label', { className: 'rate-field rate-field-tier' });
-    const labelInput = el('input', { className: 'rate-input rate-label-input', title: 'Порог (название тира) — печатается как есть' });
-    labelInput.value = rates.labels[i] ?? '';
-    labelInput.addEventListener('change', () => {
-      const v = labelInput.value.trim();
-      if (v) {
-        rates.labels[i] = v;
-        applyRates();
-      } else render();
+  // машинам СВОЕЙ ГРУППЫ и уходит в печать/сравнение (названия тиров нигде не
+  // захардкожены). Несколько групп — по строке на группу.
+  rates.delivery.forEach((g, gi) => {
+    const row = el('div', { className: 'rates-row' });
+    if (multi) row.appendChild(text('span', `Doręczenie, grupa ${groupNo(g.code)}:`, { className: 'rates-group' }));
+    g.tiers.forEach((rate, i) => {
+      const field = el('label', { className: 'rate-field rate-field-tier' });
+      const labelInput = el('input', { className: 'rate-input rate-label-input', title: 'Порог (название тира) — печатается как есть' });
+      labelInput.value = g.labels[i] ?? '';
+      labelInput.addEventListener('change', () => {
+        const v = labelInput.value.trim();
+        if (v) {
+          g.labels[i] = v;
+          applyRates(gi);
+        } else render();
+      });
+      field.appendChild(labelInput);
+      field.appendChild(document.createTextNode(': '));
+      const input = el('input', { className: 'rate-input', title: 'Ставка, zł' });
+      input.value = formatPLN(rate);
+      input.addEventListener('change', () => {
+        const n = parsePLN(input.value);
+        if (Number.isFinite(n)) {
+          g.tiers[i] = n;
+          applyRates(); // только ставка — пороги не трогаем
+        } else render();
+      });
+      field.appendChild(input);
+      row.appendChild(field);
     });
-    field.appendChild(labelInput);
-    field.appendChild(document.createTextNode(': '));
-    const input = el('input', { className: 'rate-input', title: 'Ставка, zł' });
-    input.value = formatPLN(rate);
-    input.addEventListener('change', () => {
-      const n = parsePLN(input.value);
+    section.appendChild(row);
+  });
+
+  const pickupRow = el('div', { className: 'rates-row' });
+  rates.pickup.forEach((p) => {
+    const pickupField = el('label', { className: 'rate-field' });
+    const groupPart = rates.pickup.length > 1 ? `, grupa ${groupNo(p.code)}` : '';
+    pickupField.appendChild(document.createTextNode(`Odbiór (${p.label}${groupPart}): `));
+    const pickupInput = el('input', { className: 'rate-input' });
+    pickupInput.value = formatPLN(p.rate);
+    pickupInput.addEventListener('change', () => {
+      const n = parsePLN(pickupInput.value);
       if (Number.isFinite(n)) {
-        rates.tiers[i] = n;
+        p.rate = n;
         applyRates();
       } else render();
     });
-    field.appendChild(input);
-    row.appendChild(field);
+    pickupField.appendChild(pickupInput);
+    pickupRow.appendChild(pickupField);
   });
+  section.appendChild(pickupRow);
 
-  const pickupField = el('label', { className: 'rate-field' });
-  pickupField.appendChild(document.createTextNode(`Odbiór (${getPickupTemplate(invoice).label}): `));
-  const pickupInput = el('input', { className: 'rate-input' });
-  pickupInput.value = formatPLN(rates.pickup);
-  pickupInput.addEventListener('change', () => {
-    const n = parsePLN(pickupInput.value);
-    if (Number.isFinite(n)) {
-      rates.pickup = n;
-      applyRates();
-    } else render();
-  });
-  pickupField.appendChild(pickupInput);
-  row.appendChild(pickupField);
-
-  section.appendChild(row);
-  const thresholds = parseThresholds(rates.labels);
+  // подсказка о порогах — по основной группе (у неё тиры с числами)
+  const thresholds = parseThresholds(rates.delivery[0] ? rates.delivery[0].labels : []);
   section.appendChild(
     text(
       'p',
       thresholds
-        ? `Пороги (накопительно по всей фактуре): первые ${thresholds[0]} paczek — по ставке тира 1${thresholds
+        ? `Пороги (накопительно по ${multi ? 'группе' : 'всей фактуре'}): первые ${thresholds[0]} paczek — по ставке тира 1${thresholds
             .slice(1)
             .map((t, i) => `, до ${t} — тира ${i + 2}`)
             .join('')}, остальные — по последней. Измените число в названии тира — количества по тирам пересчитаются.`
@@ -502,6 +542,7 @@ function renderTotals(inv) {
   const w = inv.summary.wynagrodzenie;
   const rows = [
     ['Doręczenie', w.doreczenie],
+    ...(hasDaily(inv) || w.doreczenieDzien ? [['Doręczenie (za dzień)', w.doreczenieDzien]] : []),
     ['Odbiór', w.odbior],
     ['Usługi', w.uslugi],
     ['Bonus/Malus', w.bonusMalus],
@@ -742,7 +783,8 @@ function renderCommandPanel() {
   input.type = 'text';
   input.value = commandDraft;
   const exampleId = (realVehicles(invoice)[0] || invoice.vehicles[0] || { id: 'NNNN' }).id;
-  input.placeholder = hasKey ? `например: удали PGB у ${exampleId} / ставки ${rates.tiers.map(() => '6.00').join(' ')}` : 'введите API-ключ в настройках';
+  const mainTiers = rates.delivery[0] ? rates.delivery[0].tiers : [];
+  input.placeholder = hasKey ? `например: удали PGB у ${exampleId} / ставки ${mainTiers.map(() => '6.00').join(' ')}` : 'введите API-ключ в настройках';
   input.disabled = !hasKey || aiLoading;
   input.addEventListener('input', () => {
     commandDraft = input.value;
@@ -862,15 +904,31 @@ function recalcAndRender() {
 // paczek — тир 1, до T2 — тир 2, остальное — тир 3; см. src/tiers.js);
 // смена ставок — только ставки. Названия без чисел — только текст.
 let tierNote = null; // подсказка под панелью после последнего применения
-function applyRates() {
-  const res = applyTierLabels(invoice.vehicles, rates.labels);
-  if (res.redistributed) tierNote = `Пороги ${res.thresholds.join(' / ')}: количества paczek по тирам пересчитаны (сводка и каждая машина).`;
-  else if (res.reason) tierNote = `Пороги не распознаны (${res.reason}) — изменены только названия тиров.`;
-  invoice.vehicles.forEach((v) => {
-    v.delivery.tiers.forEach((t, i) => {
-      if (rates.tiers[i] !== undefined) t.rate = rates.tiers[i];
+/**
+ * Применяет панель ставок: каждая группа — к машинам СВОЕЙ группы.
+ * changedGroup — индекс группы доставки, где правили ПОРОГ (название тира):
+ * названия применяются и количества перераспределяются только там; без
+ * индекса — только ставки.
+ */
+function applyRates(changedGroup) {
+  rates.delivery.forEach((g, gi) => {
+    const members = vehiclesOfGroup(invoice, 'delivery', g.code);
+    if (gi === changedGroup) {
+      const res = applyTierLabels(members, g.labels);
+      const where = rates.delivery.length > 1 ? ` (grupa ${groupNo(g.code)})` : '';
+      if (res.redistributed) tierNote = `Пороги ${res.thresholds.join(' / ')}${where}: количества paczek по тирам пересчитаны (сводка и каждая машина группы).`;
+      else if (res.reason) tierNote = `Пороги не распознаны (${res.reason})${where} — изменены только названия тиров.`;
+    }
+    members.forEach((v) => {
+      v.delivery.tiers.forEach((t, i) => {
+        if (g.tiers[i] !== undefined) t.rate = g.tiers[i];
+      });
     });
-    v.pickup.rate = rates.pickup;
+  });
+  rates.pickup.forEach((p) => {
+    vehiclesOfGroup(invoice, 'pickup', p.code).forEach((v) => {
+      v.pickup.rate = p.rate;
+    });
   });
   recalcAndRender();
 }

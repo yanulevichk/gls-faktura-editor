@@ -38,19 +38,28 @@ import { formatPLN } from '../src/format.js';
 import { buildPrintModel } from '../src/print-model.js';
 import { paginate } from '../src/print-layout.js';
 import { buildComparison } from '../src/compare.js';
+import { vehicleBase, vehicleBreakdown } from '../src/salary-calc.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SAMPLE_PATH = path.join(__dirname, '..', '10082026.pdf');
 const SAMPLE2_PATH = path.join(__dirname, '..', '325.pdf');
 const SAMPLE3_PATH = path.join(__dirname, '..', '092026.pdf');
+// LPL, Wrzesień 2026 — 10 машин + общий блок, 11 страниц (тот же формат, что 325.pdf)
+const SAMPLE4_PATH = path.join(__dirname, '..', 'lpl-092026.pdf');
+// LPL, Listopad 2026 — ДВЕ группы доставки (.../000010 три тира и .../000016
+// одна строка «Ponad 0» по 5,20), новый блок "Pojazdy (za dzień)" и новая строка
+// "Doręczenie (za dzień)" в Wynagrodzenie ogółem, 15 страниц
+const SAMPLE5_PATH = path.join(__dirname, '..', 'lpl-112026.pdf');
 
 const sample1Exists = fs.existsSync(SAMPLE_PATH);
 const sample2Exists = fs.existsSync(SAMPLE2_PATH);
 const sample3Exists = fs.existsSync(SAMPLE3_PATH);
+const sample4Exists = fs.existsSync(SAMPLE4_PATH);
+const sample5Exists = fs.existsSync(SAMPLE5_PATH);
 
-if (!sample1Exists && !sample2Exists && !sample3Exists) {
+if (!sample1Exists && !sample2Exists && !sample3Exists && !sample4Exists && !sample5Exists) {
   console.log(
-    'SKIP test/pdf-parser.test.js — ни 10082026.pdf, ни 325.pdf, ни 092026.pdf нет локально (см. .gitignore в корне репо), это ожидаемо вне машины автора.'
+    'SKIP test/pdf-parser.test.js — ни одного образца фактуры нет локально (см. .gitignore в корне репо), это ожидаемо вне машины автора.'
   );
   process.exit(0);
 }
@@ -343,6 +352,114 @@ if (sample2Exists) {
 if (sample3Exists) {
   test('[092026.pdf] печать: 8 страниц, каждый блок начинается на той же странице, что в PDF', async () => {
     assertPrintStructureMatchesPdf(await parsePdf(SAMPLE3_PATH), '092026.pdf');
+  });
+}
+
+// ============================================================
+// lpl-092026.pdf — LPL Wrzesień 2026 (регрессия: прежний формат)
+// ============================================================
+if (sample4Exists) {
+  test('[lpl-092026.pdf] без предупреждений, сверка зелёная, RAZEM 89 199,06', async () => {
+    const report = await parsePdf(SAMPLE4_PATH);
+    assert.deepEqual(report.warnings, [], JSON.stringify(report.warnings, null, 2));
+    const bad = reconcile(report.invoice, report.printed).filter((r) => !r.ok);
+    assert.deepEqual(bad, [], JSON.stringify(bad, null, 2));
+    assert.equal(formatPLN(report.invoice.summary.wynagrodzenie.razem), '89 199,06');
+    assert.equal(report.invoice.summary.deliveryGroups.length, 1, 'одна группа доставки');
+    assert.ok(!report.invoice.vehicles.some((v) => v.daily.length), 'оплаты за день в этой фактуре нет');
+  });
+  test('[lpl-092026.pdf] печать: 11 страниц, каждый блок начинается на той же странице, что в PDF', async () => {
+    const report = await parsePdf(SAMPLE4_PATH);
+    assert.equal(report.pdfPageCount, 11);
+    assertPrintStructureMatchesPdf(report, 'lpl-092026.pdf');
+    // строки Wynagrodzenie — прежние шесть, без "за день"
+    const wyn = buildPrintModel(report.invoice).blocks.find((b) => b.kind === 'wynagrodzenie');
+    assert.deepEqual(wyn.tables[0].rows.map((r) => r.name), ['Doręczenie (za paczkę)', 'Odbiór (za paczkę)', 'Usługi', 'Bonus/Malus', 'Dodatkowe pozycje', 'OOH']);
+  });
+}
+
+// ============================================================
+// lpl-112026.pdf — LPL Listopad 2026: две группы доставки + оплата за день
+// ============================================================
+if (sample5Exists) {
+  let report;
+  let inv;
+  test('[lpl-112026.pdf] разбор без предупреждений: 12 машин + общий блок, 15 страниц', async () => {
+    report = await parsePdf(SAMPLE5_PATH);
+    inv = report.invoice;
+    assert.deepEqual(report.warnings, [], JSON.stringify(report.warnings, null, 2));
+    assert.equal(report.pdfPageCount, 15);
+    const real = inv.vehicles.map((v) => v.id).filter((id) => id !== '_общие');
+    assert.deepEqual(real, ['5102', '5103', '5110', '5120', '5125', '5135', '5150', '5170', '5180', '5190', '5192', '5193']);
+  });
+
+  test('[lpl-112026.pdf] две группы доставки: основная .../000010 (3 тира), 5192/5193 — .../000016 (Ponad 0 по 5,20)', () => {
+    assert.equal(inv.groups.delivery, '5000000712/000010');
+    assert.equal(inv.groups.pickup, '5000000712/000004');
+    const v5192 = inv.vehicles.find((v) => v.id === '5192');
+    assert.equal(v5192.deliveryGroup, '5000000712/000016');
+    assert.deepEqual(v5192.delivery.tiers.map((t) => [t.label, t.qty, t.rate]), [['Ponad 0', 32, 520]]);
+    assert.equal(inv.vehicles.find((v) => v.id === '5102').deliveryGroup, undefined, 'основная группа — без своего кода');
+    const groups = inv.summary.deliveryGroups.map((g) => [g.code, g.razemQty, formatPLN(g.razemValue), g.tiers.length]);
+    assert.deepEqual(groups, [
+      ['5000000712/000010', 13942, '79 445,06', 3],
+      ['5000000712/000016', 74, '384,80', 1],
+    ]);
+    // основная сводка не смешана со второй группой
+    assert.deepEqual(inv.summary.deliveryGroup.tiers.map((t) => t.qty), [4600, 1800, 7542]);
+  });
+
+  test('[lpl-112026.pdf] "Pojazdy (za dzień)": 5192 и 5193 по 1 дню × 300,00; Wynagrodzenie — Doręczenie (za dzień) 74 / 600,00', () => {
+    ['5192', '5193'].forEach((id) => {
+      const v = inv.vehicles.find((x) => x.id === id);
+      assert.deepEqual(v.daily.map((l) => [l.name, l.qty, l.unitPrice, l.value]), [['Dni', 1, 30000, 30000]]);
+    });
+    const w = inv.summary.wynagrodzenie;
+    assert.equal(formatPLN(w.doreczenie), '79 829,86');
+    assert.equal(w.doreczenieQty, 14016);
+    assert.equal(formatPLN(w.doreczenieDzien), '600,00');
+    assert.equal(w.doreczenieDzienQty, 74);
+    assert.equal(formatPLN(w.odbior), '7 329,40');
+    assert.equal(formatPLN(w.uslugi), '-8 365,90');
+    assert.equal(formatPLN(w.bonusMalus), '508,00');
+    assert.equal(formatPLN(w.dodatkowePozycje), '5 841,98');
+    assert.equal(formatPLN(w.ooh), '3 605,48');
+    assert.equal(formatPLN(w.razem), '89 348,82');
+    assert.equal(formatPLN(inv.summary.oplaty.razem), '2 854,40');
+  });
+
+  test('[lpl-112026.pdf] ОБЯЗАТЕЛЬНАЯ СВЕРКА: всё совпадает с PDF, включая обе группы и оплату за день', () => {
+    const rows = reconcile(inv, report.printed);
+    const bad = rows.filter((r) => !r.ok);
+    assert.deepEqual(bad, [], JSON.stringify(bad, null, 2));
+    const labels = rows.map((r) => r.label);
+    assert.ok(labels.includes('Doręczenie — ogółem, grupa 5000000712/000016 (Wartość)'));
+    assert.ok(labels.includes('Pojazd 5193 — Doręczenie, za dzień RAZEM'));
+    assert.ok(labels.includes('Wynagrodzenie ogółem — Doręczenie (za dzień)'));
+  });
+
+  test('[lpl-112026.pdf] печать: 15 страниц, блоки на тех же страницах; обе сводки доставки, блоки за день, строка за день в итоге', () => {
+    assertPrintStructureMatchesPdf(report, 'lpl-112026.pdf');
+    const blocks = buildPrintModel(inv).blocks;
+    const overall = blocks.filter((b) => b.kind === 'overall-delivery');
+    assert.deepEqual(overall.map((b) => b.bars[1].code), ['5000000712/000010', '5000000712/000016']);
+    assert.deepEqual(overall[1].tables[0].rows.map((r) => [r.name, r.qty, r.unitPrice]), [['Ponad 0', 74, 520]]);
+    const d5192 = blocks.find((b) => b.key === 'delivery:5192');
+    assert.equal(d5192.bars[1].code, '5000000712/000016');
+    const daily = blocks.filter((b) => b.kind === 'daily').map((b) => b.vehicle);
+    assert.deepEqual(daily, ['5192', '5193']);
+    // порядок: доставка → за день → OOH (как в PDF)
+    const kinds = blocks.map((b) => b.kind);
+    assert.ok(kinds.lastIndexOf('delivery') < kinds.indexOf('daily') && kinds.lastIndexOf('daily') < kinds.indexOf('ooh'));
+    const wyn = blocks.find((b) => b.kind === 'wynagrodzenie');
+    assert.deepEqual(wyn.tables[0].rows.map((r) => r.name), ['Doręczenie (za paczkę)', 'Doręczenie (za dzień)', 'Odbiór (za paczkę)', 'Usługi', 'Bonus/Malus', 'Dodatkowe pozycje', 'OOH']);
+    assert.deepEqual(wyn.tables[0].rows.slice(0, 2).map((r) => r.qty), [14016, 74]);
+  });
+
+  test('[lpl-112026.pdf] зарплаты: сумма баз машин = RAZEM (оплата за день входит в базу 5192/5193)', () => {
+    const total = inv.vehicles.reduce((s, v) => s + vehicleBase(v), 0);
+    assert.equal(total, inv.summary.wynagrodzenie.razem);
+    assert.equal(vehicleBreakdown(inv.vehicles.find((v) => v.id === '5192')).dzien, 30000);
   });
 }
 

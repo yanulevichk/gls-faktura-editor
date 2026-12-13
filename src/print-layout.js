@@ -36,11 +36,14 @@ export const BAR_H_PT = 21.6; // обе плашки (серая 11pt и све�
 
 // Отступ ПОСЛЕ блока (после его последнего RAZEM; это свойство предыдущего
 // блока, не следующего: Doręczenie → OOH даёт 21.5, OOH → OOH даёт 14.4).
+// "Pojazdy (za dzień)" (Listopad 2026) по геометрии совпадает с блоком pickup:
+// плашки 35.5pt, шапка 17.7, строка 14.4, RAZEM 14.8, до следующего блока 40.2.
 export const SPACE_AFTER_BLOCK = {
   'overall-pickup': 18.0,
   'overall-delivery': 18.0,
   pickup: 21.5,
   delivery: 21.5,
+  daily: 21.5,
   ooh: 14.4,
   uslugi: 14.4,
   wynagrodzenie: 31.6,
@@ -52,18 +55,18 @@ export const SPACE_LG_SM = { ooh: 11.4, default: 14.4 };
 // Отступ перед таблицей внутри блока (после плашки или после предыдущей таблицы).
 export const SPACE_BEFORE_TABLE = { extra: 14.4, fees: 8.4 };
 // Шапка колонок: высота бокса от предыдущего элемента до начала первой строки данных.
-export const THEAD_H = { pickup: 14.5, tiers: 14.5, ooh: 10.6, surcharges: 14.4, bonusMalus: 14.4, extra: 14.4, fees: 14.4, wyn: 22.5 };
+export const THEAD_H = { pickup: 14.5, tiers: 14.5, daily: 14.5, ooh: 10.6, surcharges: 14.4, bonusMalus: 14.4, extra: 14.4, fees: 14.4, wyn: 22.5 };
 // Строка данных.
-export const ROW_H = { pickup: 14.7, tiers: 14.7, ooh: 14.4, surcharges: 14.4, bonusMalus: 14.4, extra: 14.4, fees: 14.4, wyn: 14.4 };
+export const ROW_H = { pickup: 14.7, tiers: 14.7, daily: 14.7, ooh: 14.4, surcharges: 14.4, bonusMalus: 14.4, extra: 14.4, fees: 14.4, wyn: 14.4 };
 // Строка RAZEM (бокс до следующего элемента).
-export const RAZEM_H = { pickup: 14.55, tiers: 14.55, ooh: 14.8, surcharges: 14.8, bonusMalus: 14.8, extra: 14.8, fees: 14.8, wyn: 14.7 };
+export const RAZEM_H = { pickup: 14.55, tiers: 14.55, daily: 14.55, ooh: 14.8, surcharges: 14.8, bonusMalus: 14.8, extra: 14.8, fees: 14.8, wyn: 14.7 };
 // Пустая вторая строка подписи-футера после RAZEM.
 export const SPACE_AFTER_RAZEM = { tiers: 14.4, surcharges: 14.4, bonusMalus: 14.4 };
 // Смещение текста внутри бокса (косметика, на разбиение не влияет).
 export const TEXT_OFFSET = {
   thead: { default: 1.6, ooh: 0, wyn: 3.0 },
   row: { default: 1.6, wyn: 0.5 },
-  razem: { default: 0.8, pickup: 0.55, tiers: 0.55, wyn: 0.7 },
+  razem: { default: 0.8, pickup: 0.55, tiers: 0.55, daily: 0.55, wyn: 0.7 },
 };
 
 const EPS = 0.05;

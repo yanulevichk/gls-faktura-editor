@@ -4,6 +4,8 @@
 // поэтому его можно безопасно перезапускать после любой правки qty/unitPrice/
 // override в UI.
 
+import { groupCodes, vehicleGroupCode } from './model.js';
+
 /** Строка: value = qty*unitPrice, если не задан valueOverridden. */
 function recalcLine(line) {
   if (!line.valueOverridden) {
@@ -24,43 +26,73 @@ function sumValue(lines) {
 
 /**
  * Пересчитывает всю фактуру и записывает invoice.summary:
- *  - deliveryGroup: {tiers:[{qty,value} × число тиров], razemQty, razemValue} — сумма по всем машинам
- *    (число тиров — максимум по машинам фактуры; 2, 3, 4… — не фиксировано)
- *  - pickupGroup: {qty, value} — сумма pickup по всем машинам
- *  (номера самих групп — invoice.groups, здесь только суммы)
- *  - wynagrodzenie: {doreczenie, odbior, uslugi, bonusMalus, dodatkowePozycje, ooh, razem}
+ *  - deliveryGroups: [{code, tiers:[{label, rate, qty, value}], razemQty, razemValue}] — по
+ *    каждой группе доставки (основная первой); тиры суммируются по позиции ВНУТРИ группы
+ *    (у машин одной группы одни и те же тиры), число тиров — максимум по машинам группы
+ *  - pickupGroups: [{code, label, rate, qty, value}] — то же для отбора
+ *  - deliveryGroup / pickupGroup — ОСНОВНАЯ группа (invoice.groups.*), как раньше;
+ *    у фактуры с одной группой это и есть сумма по всем машинам
+ *  - wynagrodzenie: {doreczenie, doreczenieQty, doreczenieDzien, doreczenieDzienQty,
+ *    odbior, odbiorQty, uslugi, bonusMalus, dodatkowePozycje, ooh, razem}
+ *    (doreczenieQty/odbiorQty — paczki по ВСЕМ группам: так печатает GLS)
  *  - oplaty: {razem} — Opłaty, В ОБЩИЙ razem НЕ входит
  * Возвращает тот же invoice (для удобства чейнинга).
  */
 export function recalc(invoice) {
-  const tierCount = invoice.vehicles.reduce((m, v) => Math.max(m, v.delivery.tiers.length), 0);
-  const g10Tiers = Array.from({ length: tierCount }, () => ({ qty: 0, value: 0 }));
-  let g4Qty = 0;
-  let g4Value = 0;
+  const dCodes = groupCodes(invoice, 'delivery');
+  const pCodes = groupCodes(invoice, 'pickup');
+  const dGroups = new Map(dCodes.map((code) => [code, { code, tiers: [], razemQty: 0, razemValue: 0 }]));
+  const pGroups = new Map(pCodes.map((code) => [code, { code, label: null, rate: null, qty: 0, value: 0 }]));
 
   let doreczenie = 0;
+  let doreczenieQty = 0;
+  let doreczenieDzien = 0;
+  let doreczenieDzienQty = 0;
   let odbior = 0;
+  let odbiorQty = 0;
   let uslugi = 0;
   let bonusMalus = 0;
   let dodatkowe = 0;
   let ooh = 0;
 
   for (const v of invoice.vehicles) {
-    // delivery — группа доставки (invoice.groups.delivery)
+    // старые сохранённые invoice (sessionStorage) — без блока "за день"
+    if (!Array.isArray(v.daily)) v.daily = [];
+
+    // delivery — по группе машины
+    const dg = dGroups.get(vehicleGroupCode(invoice, v, 'delivery'));
     v.delivery.tiers.forEach((tier, i) => {
       recalcTier(tier);
-      g10Tiers[i].qty += tier.qty;
-      g10Tiers[i].value += tier.value;
+      if (!dg.tiers[i]) dg.tiers[i] = { label: tier.label, rate: tier.rate, qty: 0, value: 0 };
+      dg.tiers[i].qty += tier.qty;
+      dg.tiers[i].value += tier.value;
     });
     v.delivery.razemQty = v.delivery.tiers.reduce((s, t) => s + t.qty, 0);
     v.delivery.razemValue = v.delivery.tiers.reduce((s, t) => s + t.value, 0);
+    dg.razemQty += v.delivery.razemQty;
+    dg.razemValue += v.delivery.razemValue;
     doreczenie += v.delivery.razemValue;
+    doreczenieQty += v.delivery.razemQty;
 
-    // pickup — группа отбора (invoice.groups.pickup)
+    // pickup — по группе машины
     recalcTier(v.pickup);
-    g4Qty += v.pickup.qty;
-    g4Value += v.pickup.value;
+    const pg = pGroups.get(vehicleGroupCode(invoice, v, 'pickup'));
+    if (pg.label === null || (pg.qty === 0 && v.pickup.qty > 0)) {
+      pg.label = v.pickup.label;
+      pg.rate = v.pickup.rate;
+    }
+    pg.qty += v.pickup.qty;
+    pg.value += v.pickup.value;
     odbior += v.pickup.value;
+    odbiorQty += v.pickup.qty;
+
+    // "Pojazdy (za dzień)" — оплата за день. В Wynagrodzenie ogółem GLS печатает
+    // строку "Doręczenie (za dzień)": Wartość = сумма этих блоков, Paczki =
+    // paczki машин, которые работали "за день" (в Listopad 2026: 32+42=74).
+    v.daily.forEach(recalcLine);
+    v.dailyRazem = sumValue(v.daily);
+    doreczenieDzien += v.dailyRazem;
+    if (v.daily.length) doreczenieDzienQty += v.delivery.razemQty;
 
     // ooh / surcharges (Usługi Dopłaty) / bonusMalus / extra (Dodatkowe pozycje)
     v.ooh.forEach(recalcLine);
@@ -80,21 +112,34 @@ export function recalc(invoice) {
     dodatkowe += v.extraRazem;
   }
 
-  const g10RazemQty = g10Tiers.reduce((s, t) => s + t.qty, 0);
-  const g10RazemValue = g10Tiers.reduce((s, t) => s + t.value, 0);
+  // тиры без единой машины (дыры по позиции) — нулевые
+  dGroups.forEach((g) => {
+    for (let i = 0; i < g.tiers.length; i += 1) if (!g.tiers[i]) g.tiers[i] = { label: '', rate: 0, qty: 0, value: 0 };
+  });
 
   // Opłaty — отдельная таблица, свой RAZEM, в общий итог не входит
   invoice.fees.forEach(recalcLine);
   const feesRazem = sumValue(invoice.fees);
 
-  const razem = doreczenie + odbior + uslugi + bonusMalus + dodatkowe + ooh;
+  const razem = doreczenie + doreczenieDzien + odbior + uslugi + bonusMalus + dodatkowe + ooh;
+
+  const deliveryGroups = [...dGroups.values()];
+  const pickupGroups = [...pGroups.values()];
+  const mainD = deliveryGroups[0];
+  const mainP = pickupGroups[0];
 
   invoice.summary = {
-    deliveryGroup: { tiers: g10Tiers, razemQty: g10RazemQty, razemValue: g10RazemValue },
-    pickupGroup: { qty: g4Qty, value: g4Value },
+    deliveryGroups,
+    pickupGroups,
+    deliveryGroup: { tiers: mainD.tiers, razemQty: mainD.razemQty, razemValue: mainD.razemValue },
+    pickupGroup: { qty: mainP.qty, value: mainP.value },
     wynagrodzenie: {
       doreczenie,
+      doreczenieQty,
+      doreczenieDzien,
+      doreczenieDzienQty,
       odbior,
+      odbiorQty,
       uslugi,
       bonusMalus,
       dodatkowePozycje: dodatkowe,

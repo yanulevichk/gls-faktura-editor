@@ -189,6 +189,56 @@ F_v(T'i) − F_v(T'i−1); Σ по тирам = новые пороги ровн
 AI-операцию `setTierLabels`. Проверено вживую на LPL 09/2026:
 3500/4800 → 3 500 / 1 300 / 9 965, RAZEM пересчитан. `test/tiers.test.js`.
 
+Правки 2026-12-13 — фактура LPL Listopad 2026 (`lpl-112026.pdf`, 15 страниц,
+в `.gitignore`, как и `lpl-092026.pdf` — LPL Wrzesień 2026, 11 страниц; теперь
+`.gitignore` закрывает любые `/*.pdf` в корне). Старый парсер на ней ломался
+(RAZEM не найден, «машина 3 605,48», 38 нераспознанных токенов). Три новых
+вещи в формате GLS и что сделано:
+(1) **Несколько групп одного типа.** Доставка у 10 машин шла под
+`5000000712/000010` (три тира), а у 5192/5193 — под `…/000016` с одной строкой
+«Ponad 0» по 5,20; у каждой группы своя сводка «Łączny przegląd». Код группы
+теперь живёт на машине (`v.deliveryGroup`/`v.pickupGroup`, только если не
+основная; основная — первый встреченный код, `invoice.groups.*`). `model.js`:
+`vehicleGroupCode`, `groupCodes`, `vehiclesOfGroup`, `getTierTemplate(inv, code?)`,
+`getPickupTemplate(inv, code?)`. `recalc.js`: `summary.deliveryGroups`/
+`pickupGroups` (тиры суммируются по позиции ВНУТРИ группы), `deliveryGroup`/
+`pickupGroup` = основная группа (раньше тир «Ponad 0» второй группы прибавился
+бы к «Poniżej 4600»). Парсер: `printed.deliveryGroups[code]`/`pickupGroups[code]`,
+layout `overall` несёт `code`; разные коды больше не warning. Печать: по
+сводке на группу (ключ основной — прежний `overall-delivery`, остальных —
+`overall-delivery:<код>`), плашка машины — код её группы. Редактор: карточка
+сводки на группу, панель «Ставки и пороги» — строка на группу (`rates.delivery[]`,
+`rates.pickup[]`; ставки/пороги группы применяются только к её машинам,
+`applyRates(gi)` — только при смене порога). ИИ: `setRates`/`setTierLabels`
+по основной группе или `"group":"000016"`.
+(2) **Новый блок «Pojazdy (za dzień)»** — оплата за день: `Pojazd` id →
+[Ilość, Cena jedn.(PLN), Wartość] → «Dni» N ставка сумма → «Doręczenie, za
+dzień» RAZEM: только сумма. `v.daily` (строки как OOH, с `seg`), `v.dailyRazem`,
+layout `{kind:'daily', vehicle, seg}`, печатный блок `daily` (геометрия =
+pickup), сверка по машине, редактор (блок у машин, если в фактуре есть
+оплата за день), зарплаты (`breakdown.dzien`, строка видна только ≠ 0), ИИ
+(`block:"daily"`).
+(3) **«Wynagrodzenie ogółem» читается гибко**: строки в любом порядке и
+наборе (`WYN_ROWS` в парсере), 1 или 2 числа на строку, порядок пишется в
+layout (`rows`) и печать его повторяет. Новая строка «Doręczenie (za dzień)»:
+Wartość = Σ daily, Paczki = paczki машин с оплатой за день (74 = 32+42) →
+`wynagrodzenie.doreczenieDzien`/`doreczenieDzienQty`, входит в RAZEM.
+Неизвестная строка — warning «новая строка …», в пересчёт не входит.
+Гибкость вообще: «RAZEM:» читается с 1 или 2 числами по форме токенов
+(`readRazemTail`); якоря OOH/Usługi/Pojazdy… считаются блоком только если за
+ними идёт «Pojazd» (`isBlockStartAt` — так строка «OOH» внутри итога больше не
+превращается в машину); неизвестный блок вида «Pojazdy (za …)» даёт понятный
+warning «новый вид блока … суммы не учтены». Старые invoice из sessionStorage
+без `daily` recalc() дополняет сам.
+Проверено: `lpl-112026.pdf` — без предупреждений, сверка 91 строка зелёная,
+RAZEM 89 348,82, печать 15/15 страниц, каждый блок на своей странице, вкладка
+сравнения «идентично» (64 блока); `lpl-092026.pdf` — без изменений (11/11,
+89 199,06). Вживую в браузере: смена ставки группы 000016 на 6,00 меняет
+только 5192/5193. Тесты: +6 в `pdf-parser` (два новых образца), +7 в
+`flex-synthetic` (две группы, за день, неизвестный блок/строка, «OOH» в
+итоге, старый invoice). Итого 104 теста (без трёх старых образцов, которых
+на этой машине нет).
+
 Что НЕ проверялось глазами: реальная печать Ctrl+P → Save as PDF
 пользователем (headless `page.pdf()` с `prefer_css_page_size` даёт ровно
 11/11/7/8 страниц без пустых).
@@ -204,8 +254,8 @@ AI-операцию `setTierLabels`. Проверено вживую на LPL 09
 npm test          # runs all nine test files, node's built-in assert, no test framework
 node test/recalc.test.js
 node test/ui-scenarios.test.js
-node test/pdf-parser.test.js   # разбирает 10082026.pdf, 325.pdf И 092026.pdf через pdfjs-dist (devDependency);
-                                # каждый образец гейтится своим fs.existsSync — все три в .gitignore,
+node test/pdf-parser.test.js   # разбирает 10082026.pdf, 325.pdf, 092026.pdf, lpl-092026.pdf, lpl-112026.pdf через pdfjs-dist;
+                                # каждый образец гейтится своим fs.existsSync — все в .gitignore,
                                 # блок без файла просто печатает SKIP и не падает
 node test/salary-calc.test.js
 node test/ai-ops.test.js       # чистая логика операций (src/ai/ops.js) — без сети, без Anthropic API
@@ -244,18 +294,20 @@ Each test file is its own tiny hand-rolled runner (array of `{name, fn}`, run in
 
 ```
 invoice = { header, groups: {delivery, pickup}, vehicles: [vehicle...], fees: [line...], layout: [...]|null, summary }
-layout entry = { kind:'overall', sub } | { kind:'pickup'|'delivery', vehicle } | { kind:'ooh', vehicle, seg }
-             | { kind:'uslugi', vehicle, seg, tables:['surcharges'|'bonusMalus'|'extra'...] } | { kind:'wynagrodzenie'|'oplaty' }
+layout entry = { kind:'overall', sub, code } | { kind:'pickup'|'delivery', vehicle } | { kind:'daily'|'ooh', vehicle, seg }
+             | { kind:'uslugi', vehicle, seg, tables:['surcharges'|'bonusMalus'|'extra'...] }
+             | { kind:'wynagrodzenie', rows:['doreczenie','doreczenieDzien',...] } | { kind:'oplaty' }
              — each with page (PDF page the block starts on) and y (anchor y, pt from page top); see src/pdf/parse-invoice.js
-vehicle = { id, delivery: { tiers: [tier x3], razemQty, razemValue },
-            pickup: tier-shaped, ooh: [line...], surcharges: [line...],
+vehicle = { id, deliveryGroup?, pickupGroup?,          // код группы, только если НЕ основная (invoice.groups.*)
+            delivery: { tiers: [tier × N], razemQty, razemValue },
+            pickup: tier-shaped, daily: [line...] /* Pojazdy (za dzień) */, ooh: [line...], surcharges: [line...],
             bonusMalus: [line...], extra: [line...],
-            oohRazem, surchargesRazem, bonusMalusRazem, extraRazem }  // razem* set by recalc()
+            dailyRazem, oohRazem, surchargesRazem, bonusMalusRazem, extraRazem }  // razem* set by recalc()
 tier  = { label, qty, rate, value }               // value = qty*rate, no override
 line  = { name, qty, unitPrice, value, valueOverridden, vehicle?, opis?, seg? }  // vehicle/opis — только у fees; seg — печатный блок (ooh/surcharges/bonusMalus/extra), из PDF
 ```
 
-`invoice.summary` (entirely computed by `recalc()`, never hand-edited) holds `deliveryGroup` (delivery tiers totals across all vehicles), `pickupGroup` (pickup totals), `wynagrodzenie` (the six components + `razem` grand total), and `oplaty` (fees total — explicitly **excluded** from the grand `razem`).
+`invoice.summary` (entirely computed by `recalc()`, never hand-edited) holds `deliveryGroups`/`pickupGroups` (per group code, main first), `deliveryGroup`/`pickupGroup` (the MAIN group — with a single group that is all vehicles), `wynagrodzenie` (`doreczenie`+`doreczenieQty`, `doreczenieDzien`+`doreczenieDzienQty`, `odbior`+`odbiorQty`, `uslugi`, `bonusMalus`, `dodatkowePozycje`, `ooh`, `razem` grand total), and `oplaty` (fees total — explicitly **excluded** from the grand `razem`).
 
 `invoice.groups = { delivery, pickup }` — the literal "Grupa pojazdów" codes from the PDF (e.g. `5000000215/000017`). **Never hardcode these**: the delivery group number differs between invoices (`/000010` in 10082026.pdf, `/000017` in 092026.pdf) and the contract prefix differs too (`5000000712/…` in 325.pdf). The parser tells pickup from delivery by *structure* (one "Ponad 0" row vs. three tiers), not by code; `DEFAULT_GROUP_CODES` (`model.js`) is only the fixture/legacy fallback. Fee lines (`invoice.fees`) may additionally carry `vehicle` and `opis` (literal "Numer pojazdu"/"Opis" from the PDF) — kept per line, not per code, because one Materiał code can repeat for different vehicles.
 

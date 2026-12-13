@@ -30,14 +30,22 @@
 //     label→следующий токен на каждое поле.
 //   "Łączny przegląd dla wszystkich grup pojazdów (za paczkę)" → "Grupa
 //     pojazdów" <code> → строки тиров → подпись → "RAZEM:" qty value.
+//     Таких сводок одного типа может быть НЕСКОЛЬКО — по одной на группу
+//     (Listopad 2026: доставка .../000010 и .../000016); printed.*Groups[code].
 //   "Pojazdy z grupy pojazdów (za paczkę)" → "Pojazd" <id> → "Grupa
-//     pojazdów" <code> → то же самое, но на одну машину.
+//     pojazdów" <code> → то же самое, но на одну машину; код группы
+//     запоминается у машины (v.deliveryGroup / v.pickupGroup).
+//   "Pojazdy (za dzień)" → "Pojazd" <id> → строки ("Dni" N ставка сумма) до
+//     "RAZEM:" (только сумма) — оплата за день, v.daily.
 //   "OOH" → "Pojazd" <id?> → строки до "RAZEM:".
 //   "Usługi pojazdów" → "Pojazd" <id?> → 0..3 под-таблицы подряд
 //     (surcharges/bonusMalus/extra), у каждой своя подпись и "RAZEM:".
 //     "Pojazd" без номера — общие позиции → виртуальная машина
 //     VIRTUAL_VEHICLE_ID (readOptionalVehicleId).
-//   "Wynagrodzenie ogółem (PLN)" → 6 строк + итоговый "RAZEM:".
+//   "Wynagrodzenie ogółem (PLN)" → строки в любом порядке/наборе (WYN_ROWS,
+//     в т.ч. "Doręczenie (za dzień)") + итоговый "RAZEM:".
+//   Якоря OOH/Usługi/Pojazdy… — блок, только если за ними идёт "Pojazd"
+//   (isBlockStartAt): строка "OOH" внутри Wynagrodzenie — не блок.
 //   "Opłaty" → строки [Materiał, (Numer pojazdu?), Opis, Ilość, Cena,
 //     Wartość] до "RAZEM:"; любые коды Materiał. Numer pojazdu отличаем от
 //     Opis чисто по форме (весь из цифр, без пробела-разделителя тысяч).
@@ -80,12 +88,40 @@ const norm = (s) => String(s).replace(/\s+/g, '').toLowerCase();
 
 const A_OVERALL = norm('Łączny przegląd dla wszystkich grup pojazdów (za paczkę)');
 const A_VEHICLE_GROUP = norm('Pojazdy z grupy pojazdów (za paczkę)');
+// Оплата «за день» (Listopad 2026): "Pojazdy (za dzień)" → "Pojazd" id →
+// [Ilość, Cena, Wartość] → "Dni" N ставка сумма → "Doręczenie, za dzień" RAZEM: сумма.
+const A_DAILY = norm('Pojazdy (za dzień)');
 const A_OOH = norm('OOH');
 const A_USLUGI = norm('Usługi pojazdów');
 const A_WYNAGRODZENIE = norm('Wynagrodzenie ogółem (PLN)');
 const A_OPLATY = norm('Opłaty');
 const A_RAZEM = norm('RAZEM:');
-const ALL_ANCHORS = [A_OVERALL, A_VEHICLE_GROUP, A_OOH, A_USLUGI, A_WYNAGRODZENIE, A_OPLATY];
+const A_POJAZD = norm('Pojazd');
+const ALL_ANCHORS = [A_OVERALL, A_VEHICLE_GROUP, A_DAILY, A_OOH, A_USLUGI, A_WYNAGRODZENIE, A_OPLATY];
+// Якоря, после которых ОБЯЗАТЕЛЬНО идёт "Pojazd": тот же текст в другом месте
+// (строка "OOH" внутри Wynagrodzenie ogółem) — не начало блока.
+const NEEDS_POJAZD = new Set([A_VEHICLE_GROUP, A_DAILY, A_OOH, A_USLUGI]);
+
+/** Начинается ли с позиции cur (+offset) настоящий блок, а не похожий текст. */
+function isBlockStartAt(cur, offset = 0) {
+  const tok = cur.peek(offset);
+  if (tok === undefined) return false;
+  const n = norm(tok);
+  if (!ALL_ANCHORS.includes(n)) return false;
+  if (NEEDS_POJAZD.has(n)) {
+    const nxt = cur.peek(offset + 1);
+    return nxt !== undefined && norm(nxt) === A_POJAZD;
+  }
+  return true;
+}
+
+// Неизвестный блок по форме «Pojazdy (za …)» / «Łączny przegląd … (za …)»: новый
+// вид оплаты, которого не было в образцах. Разбирать его наугад нельзя — но и
+// молча терять нельзя: даём понятное предупреждение с названием блока.
+const isUnknownPayBlock = (tok) =>
+  typeof tok === 'string' &&
+  !ALL_ANCHORS.includes(norm(tok)) &&
+  /^(pojazdy(zgrupypojazdów)?|łącznyprzegląd.*)\(za[^)]+\)$/.test(norm(tok));
 
 const HEADER_CELLS = new Set([
   'paczki',
@@ -101,6 +137,8 @@ const HEADER_CELLS = new Set([
 ]);
 
 const isIntLike = (tok) => typeof tok === 'string' && /^-?\d[\d ]*$/.test(tok);
+// Сумма в PDF всегда с двумя знаками после запятой: "1 430,00", "-46,50".
+const isMoneyLike = (tok) => typeof tok === 'string' && /^-?\d[\d ]*,\d{2}$/.test(tok);
 // "Numer pojazdu" в Opłaty — короткое число БЕЗ пробелов (5103, 1240); в
 // отличие от Ilość у него никогда нет пробела-разделителя тысяч (реальные
 // qty вроде "14 600" его содержат) — этим и отличаем поле от Ilość.
@@ -172,10 +210,24 @@ function mustMoney(tok) {
   return n;
 }
 
-function recoverToNextAnchor(cur, anchorsNorm = ALL_ANCHORS) {
-  while (!cur.atEnd() && !anchorsNorm.includes(norm(cur.peek()))) {
+function recoverToNextAnchor(cur) {
+  while (!cur.atEnd() && !isBlockStartAt(cur)) {
     cur.next();
   }
+}
+
+/**
+ * Хвост "RAZEM:" — одно число (сумма) или два (Ilość + сумма). Форма
+ * определяется по самим токенам, а не по типу блока: в разных блоках и
+ * разных фактурах GLS печатает то так, то так.
+ * @returns {{qty: number|null, value: number}}
+ */
+function readRazemTail(cur) {
+  if (isIntLike(cur.peek()) && isMoneyLike(cur.peek(1))) {
+    const qty = mustInt(cur.next());
+    return { qty, value: mustMoney(cur.next()) };
+  }
+  return { qty: null, value: mustMoney(cur.next()) };
 }
 
 function skipHeaderCells(cur, max = 8) {
@@ -296,16 +348,13 @@ function tierKind(rows, footerLabel) {
   return null;
 }
 
-// Запоминаем код группы (дословно из PDF). Если в разных блоках одной
-// фактуры для одного типа встретились разные коды — первый выигрывает,
-// а расхождение уходит в warnings: это не ломает суммы, но надо глазами.
-function rememberGroupCode(groups, kind, code, warnings, section) {
+// Запоминаем код группы (дословно из PDF). Первый встреченный код типа —
+// ОСНОВНАЯ группа фактуры (invoice.groups[kind]); другие коды того же типа —
+// это не ошибка, а ещё одна группа (Listopad 2026: доставка .../000010 и
+// .../000016), машины таких групп помнят свой код (v.deliveryGroup).
+function rememberGroupCode(groups, kind, code) {
   if (!code) return;
-  if (!groups[kind]) {
-    groups[kind] = code;
-  } else if (groups[kind] !== code) {
-    warnings.push({ section, message: `код группы ${kind} отличается: "${groups[kind]}" и "${code}" — требует проверки` });
-  }
+  if (!groups[kind]) groups[kind] = code;
 }
 
 function readTierBlockTail(cur, section, warnings) {
@@ -315,9 +364,9 @@ function readTierBlockTail(cur, section, warnings) {
     return null;
   }
   cur.next(); // 'RAZEM:'
-  const razemQty = mustInt(cur.next());
-  const razemValue = mustMoney(cur.next());
-  return { rows, kind: tierKind(rows, footerLabel), razemQty, razemValue };
+  const tailRazem = readRazemTail(cur);
+  const razemQty = tailRazem.qty ?? rows.reduce((s, r) => s + r.qty, 0);
+  return { rows, kind: tierKind(rows, footerLabel), razemQty, razemValue: tailRazem.value };
 }
 
 function parseOverallGroupBlock(cur, ctx) {
@@ -325,8 +374,11 @@ function parseOverallGroupBlock(cur, ctx) {
   const { page, y } = anchorPos(cur);
   try {
     cur.next(); // anchor
-    cur.next(); // 'Grupa pojazdów'
-    const code = cur.next();
+    let code = null;
+    if (!cur.atEnd() && norm(cur.peek()) === norm('Grupa pojazdów')) {
+      cur.next();
+      code = cur.next();
+    }
     skipHeaderCells(cur);
     const tail = readTierBlockTail(cur, 'Łączny przegląd', warnings);
     if (!tail) return;
@@ -335,14 +387,15 @@ function parseOverallGroupBlock(cur, ctx) {
       warnings.push({ section: 'Łączny przegląd', message: `не удалось определить тип сводки (код "${code}", строк ${rows.length}) — сводка пропущена` });
       return;
     }
-    const key = kind === 'pickup' ? 'pickupGroup' : 'deliveryGroup';
-    const prev = printed[key];
-    // повтор сводки того же типа (перенос) — складываем
-    printed[key] = prev
+    rememberGroupCode(groups, kind, code);
+    const groupCode = code || groups[kind];
+    // сводки — по коду группы; повтор сводки той же группы (перенос) — складываем
+    const byCode = kind === 'pickup' ? printed.pickupGroups : printed.deliveryGroups;
+    const prev = byCode[groupCode];
+    byCode[groupCode] = prev
       ? { qty: prev.qty + razemQty, value: prev.value + razemValue, rows: mergeTierRows(prev.rows, rows) }
       : { qty: razemQty, value: razemValue, rows };
-    if (!prev) pushLayout(ctx, { kind: 'overall', sub: kind, page, y });
-    rememberGroupCode(groups, kind, code, warnings, 'Łączny przegląd');
+    if (!prev) pushLayout(ctx, { kind: 'overall', sub: kind, code: groupCode, page, y });
   } catch (err) {
     warnings.push({ section: 'Łączny przegląd', message: `ошибка разбора: ${err.message}` });
     recoverToNextAnchor(cur);
@@ -386,7 +439,16 @@ function parseVehicleGroupBlock(cur, ctx) {
       return;
     }
     const v = getVehicle(id);
-    rememberGroupCode(groups, kind, code, warnings, `Pojazd ${id}`);
+    rememberGroupCode(groups, kind, code);
+    // код группы — у самой машины (групп одного типа в фактуре может быть несколько)
+    const codeKey = kind === 'pickup' ? 'pickupGroup' : 'deliveryGroup';
+    if (code) {
+      if (v[codeKey] && v[codeKey] !== code) {
+        warnings.push({ section: `Pojazd ${id}`, message: `у машины два кода группы ${kind}: "${v[codeKey]}" и "${code}" — строки склеены в первую, требует проверки` });
+      } else {
+        v[codeKey] = code;
+      }
+    }
     const p = printed.vehicles[id];
     // первый блок этого типа у машины — в layout; повтор (перенос) — склейка
     if (!p[kind]) pushLayout(ctx, { kind, vehicle: id, page, y });
@@ -443,11 +505,11 @@ function readQuadRowsUntilRazem(cur, warnings, sectionLabel) {
   }
   if (cur.atEnd()) {
     warnings.push({ section: sectionLabel, message: 'не найден RAZEM: — блок не закрыт, часть строк могла потеряться' });
-    return { rows, razemValue: null, footerLabel };
+    return { rows, razemValue: null, razemQty: null, footerLabel };
   }
   cur.next(); // 'RAZEM:'
-  const razemValue = mustMoney(cur.next());
-  return { rows, razemValue, footerLabel };
+  const tail = readRazemTail(cur);
+  return { rows, razemValue: tail.value, razemQty: tail.qty, footerLabel };
 }
 
 function appendLines(v, kind, rows, seg) {
@@ -458,6 +520,42 @@ function addPrinted(p, kind, razemValue) {
   if (razemValue === null) return;
   const prev = p[kind];
   p[kind] = { value: (prev ? prev.value : 0) + razemValue };
+}
+
+// "Pojazdy (za dzień)" — оплата машины за день. Каждый якорь — отдельный
+// печатный блок (seg), строки дописываются (как OOH), печатный RAZEM
+// складывается для сверки.
+function parseDailyBlock(cur, ctx) {
+  const { getVehicle, printed, warnings } = ctx;
+  const { page, y } = anchorPos(cur);
+  const label = 'Pojazdy (za dzień)';
+  try {
+    cur.next(); // anchor
+    if (!cur.atEnd() && norm(cur.peek()) === A_POJAZD) cur.next();
+    const id = readOptionalVehicleId(cur);
+    // код группы в этом блоке в образце не печатается; если появится — пропускаем
+    if (!cur.atEnd() && norm(cur.peek()) === norm('Grupa pojazdów')) {
+      cur.next();
+      cur.next();
+    }
+    skipHeaderCells(cur);
+    const { rows, razemValue, footerLabel } = readQuadRowsUntilRazem(cur, warnings, `${label} — Pojazd ${id ?? '?'}`);
+    if (!id) {
+      warnings.push({ section: label, message: 'не удалось определить id машины' });
+      return;
+    }
+    if (footerLabel && !norm(footerLabel).startsWith(norm('Doręczenie'))) {
+      warnings.push({ section: `${label} — Pojazd ${id}`, message: `необычная подпись блока "${footerLabel}" — строки учтены как оплата за день, требует проверки` });
+    }
+    const v = getVehicle(id);
+    const seg = ctx.nextSeg();
+    pushLayout(ctx, { kind: 'daily', vehicle: id, seg, page, y });
+    appendLines(v, 'daily', rows, seg);
+    addPrinted(printed.vehicles[id], 'daily', razemValue);
+  } catch (err) {
+    warnings.push({ section: label, message: `ошибка разбора: ${err.message}` });
+    recoverToNextAnchor(cur);
+  }
 }
 
 function parseOohBlock(cur, ctx) {
@@ -535,44 +633,66 @@ function parseUslugiBlock(cur, ctx) {
 // ---------------------------------------------------------------------------
 // Wynagrodzenie ogółem / Opłaty
 
+// Строки "Wynagrodzenie ogółem": подпись → ключ. Строки читаются в ЛЮБОМ
+// порядке и в любом наборе (Listopad 2026 добавил "Doręczenie (za dzień)"
+// между доставкой и отбором); у строки 1 число (Wartość) или 2 (Paczki +
+// Wartość). Порядок строк запоминается в layout — печать повторит его.
+export const WYN_ROWS = [
+  ['doreczenie', 'Doręczenie (za paczkę)', true],
+  ['doreczenieDzien', 'Doręczenie (za dzień)', true],
+  ['odbior', 'Odbiór (za paczkę)', true],
+  ['uslugi', 'Usługi', false],
+  ['bonusMalus', 'Bonus/Malus', false],
+  ['dodatkowePozycje', 'Dodatkowe pozycje', false],
+  ['ooh', 'OOH', false],
+];
+const WYN_KEY_BY_LABEL = new Map(WYN_ROWS.map(([key, label]) => [norm(label), key]));
+const WYN_WITH_QTY = new Set(WYN_ROWS.filter(([, , q]) => q).map(([key]) => key));
+
 function parseWynagrodzenieBlock(cur, ctx) {
   const { printed, warnings } = ctx;
-  pushLayout(ctx, { kind: 'wynagrodzenie', ...anchorPos(cur) });
+  const entry = pushLayout(ctx, { kind: 'wynagrodzenie', rows: [], ...anchorPos(cur) });
+  const section = 'Wynagrodzenie ogółem';
   try {
     cur.next(); // anchor
     skipHeaderCells(cur);
     const w = {};
-    const readQtyValueRow = (labelNorm, key) => {
-      if (cur.atEnd() || norm(cur.peek()) !== labelNorm) {
-        warnings.push({ section: 'Wynagrodzenie ogółem', message: `ожидалась строка "${key}"` });
-        return;
+    let guard = 0;
+    while (!cur.atEnd() && norm(cur.peek()) !== A_RAZEM && guard < 40) {
+      guard += 1;
+      if (isHeaderCell(cur.peek())) {
+        cur.next();
+        continue;
       }
-      cur.next();
-      w[key] = { qty: mustInt(cur.next()), value: mustMoney(cur.next()) };
-    };
-    const readValueRow = (labelNorm, key) => {
-      if (cur.atEnd() || norm(cur.peek()) !== labelNorm) {
-        warnings.push({ section: 'Wynagrodzenie ogółem', message: `ожидалась строка "${key}"` });
-        return;
+      if (isBlockStartAt(cur) && !WYN_KEY_BY_LABEL.has(norm(cur.peek()))) break; // блок кончился без RAZEM
+      const label = cur.next();
+      const nums = [];
+      while (!cur.atEnd() && nums.length < 2 && (isIntLike(cur.peek()) || isMoneyLike(cur.peek()))) nums.push(cur.next());
+      if (!nums.length) {
+        warnings.push({ section, message: `строка "${label}" без суммы — пропущена` });
+        continue;
       }
-      cur.next();
-      w[key] = mustMoney(cur.next());
-    };
-    readQtyValueRow(norm('Doręczenie (za paczkę)'), 'doreczenie');
-    readQtyValueRow(norm('Odbiór (za paczkę)'), 'odbior');
-    readValueRow(norm('Usługi'), 'uslugi');
-    readValueRow(norm('Bonus/Malus'), 'bonusMalus');
-    readValueRow(norm('Dodatkowe pozycje'), 'dodatkowePozycje');
-    readValueRow(norm('OOH'), 'ooh');
+      const value = mustMoney(nums[nums.length - 1]);
+      const qty = nums.length === 2 ? mustInt(nums[0]) : null;
+      const key = WYN_KEY_BY_LABEL.get(norm(label));
+      if (!key) {
+        (w.other = w.other || []).push({ label, qty, value });
+        entry.rows.push(`other:${label}`);
+        warnings.push({ section, message: `новая строка "${label}" (${nums.join(' / ')}) — в пересчёт не входит, проверьте RAZEM в сверке` });
+        continue;
+      }
+      w[key] = WYN_WITH_QTY.has(key) ? { qty, value } : value;
+      entry.rows.push(key);
+    }
     if (!cur.atEnd() && norm(cur.peek()) === A_RAZEM) {
       cur.next();
-      w.razem = mustMoney(cur.next());
+      w.razem = readRazemTail(cur).value;
     } else {
-      warnings.push({ section: 'Wynagrodzenie ogółem', message: 'не найден итоговый RAZEM:' });
+      warnings.push({ section, message: 'не найден итоговый RAZEM:' });
     }
     printed.wynagrodzenie = w;
   } catch (err) {
-    warnings.push({ section: 'Wynagrodzenie ogółem', message: `ошибка разбора: ${err.message}` });
+    warnings.push({ section, message: `ошибка разбора: ${err.message}` });
     recoverToNextAnchor(cur);
   }
 }
@@ -622,7 +742,7 @@ function readFeesRowsUntilRazem(cur, warnings) {
     return { rows, info, razemValue: null };
   }
   cur.next();
-  const razemValue = mustMoney(cur.next());
+  const razemValue = readRazemTail(cur).value;
   return { rows, info, razemValue };
 }
 
@@ -661,7 +781,9 @@ export function parseTokens(tokens, tokenPages = null, tokenY = null) {
   const cur = new Cursor(tokens, tokenPages, tokenY);
   const warnings = [];
   const header = { period: '', printDate: '', supplierName: '', supplierNo: '', contractNo: '' };
-  const printed = { pickupGroup: null, deliveryGroup: null, vehicles: {}, wynagrodzenie: {}, oplaty: {} };
+  // pickupGroups/deliveryGroups — печатные сводки по КОДУ группы;
+  // pickupGroup/deliveryGroup (ниже) — сводка основной группы, как раньше.
+  const printed = { pickupGroup: null, deliveryGroup: null, pickupGroups: {}, deliveryGroups: {}, vehicles: {}, wynagrodzenie: {}, oplaty: {} };
   const feesInfo = {};
   // коды "Grupa pojazdów" дословно из PDF; если какого-то блока в PDF нет,
   // createInvoice подставит DEFAULT_GROUP_CODES
@@ -673,7 +795,7 @@ export function parseTokens(tokens, tokenPages = null, tokenY = null) {
       // Никаких дефолтов тиров/ставок здесь: что у машины реально напечатано
       // (deliveryRows/pickupRows), то и будет; для отсутствующих блоков
       // шаблон подбирается ниже из ЭТОЙ ЖЕ фактуры (см. tierTemplate).
-      vehiclesById.set(id, { id, deliveryRows: null, pickupRows: null, ooh: [], surcharges: [], bonusMalus: [], extra: [] });
+      vehiclesById.set(id, { id, deliveryRows: null, pickupRows: null, daily: [], ooh: [], surcharges: [], bonusMalus: [], extra: [] });
       printed.vehicles[id] = {};
     }
     return vehiclesById.get(id);
@@ -690,6 +812,7 @@ export function parseTokens(tokens, tokenPages = null, tokenY = null) {
   const HANDLERS = new Map([
     [A_OVERALL, parseOverallGroupBlock],
     [A_VEHICLE_GROUP, parseVehicleGroupBlock],
+    [A_DAILY, parseDailyBlock],
     [A_OOH, parseOohBlock],
     [A_USLUGI, parseUslugiBlock],
     [A_WYNAGRODZENIE, parseWynagrodzenieBlock],
@@ -697,14 +820,22 @@ export function parseTokens(tokens, tokenPages = null, tokenY = null) {
   ]);
   let seenWynagrodzenie = false;
   let seenOplaty = false;
-  const unknown = [];
+  // нераспознанные куски документа: [{start, count}] — каждое отдельно в warnings
+  const unknownRuns = [];
+  let run = null;
   while (!cur.atEnd()) {
     const key = norm(cur.peek());
-    const handler = HANDLERS.get(key);
+    const handler = isBlockStartAt(cur) ? HANDLERS.get(key) : null;
     if (!handler) {
-      unknown.push(cur.next());
+      const tok = cur.next();
+      if (!run) {
+        run = { start: tok, count: 0, page: cur.tokenPages ? cur.tokenPages[cur.pos - 1] : null };
+        unknownRuns.push(run);
+      }
+      run.count += 1;
       continue;
     }
+    run = null;
     if (key === A_WYNAGRODZENIE) seenWynagrodzenie = true;
     if (key === A_OPLATY) seenOplaty = true;
     const before = cur.pos;
@@ -713,24 +844,37 @@ export function parseTokens(tokens, tokenPages = null, tokenY = null) {
   }
   if (!seenWynagrodzenie) warnings.push({ section: 'Wynagrodzenie ogółem', message: 'блок не найден' });
   if (!seenOplaty) warnings.push({ section: 'Opłaty', message: 'блок не найден' });
-  if (unknown.length) {
+  unknownRuns.forEach((r) => {
+    const where = r.page ? ` (стр. ${r.page})` : '';
     warnings.push({
       section: 'document',
-      message: `нераспознанные токены вне блоков (${unknown.length}), начиная с "${unknown[0]}"`,
+      message: isUnknownPayBlock(r.start)
+        ? `новый вид блока «${r.start}»${where} — программа его ещё не знает, ${r.count} ячеек пропущено; суммы этого блока не учтены, сверка RAZEM покажет разницу`
+        : `нераспознанные токены вне блоков (${r.count})${where}, начиная с "${r.start}"`,
     });
-  }
+  });
+
+  // printed.pickupGroup/deliveryGroup — сводка ОСНОВНОЙ группы (первый код)
+  printed.pickupGroup = (groups.pickup && printed.pickupGroups[groups.pickup]) || null;
+  printed.deliveryGroup = (groups.delivery && printed.deliveryGroups[groups.delivery]) || null;
 
   // Шаблон тиров/ставок для машин, у которых блок в PDF не напечатан
-  // (0 paczek): сначала общая сводка этой фактуры, иначе первая машина с
-  // блоком, и только если в фактуре вообще нет образца — константы model.js.
+  // (0 paczek): сначала общая сводка ОСНОВНОЙ группы этой фактуры, иначе
+  // первая машина основной группы с блоком, иначе любая, и только если в
+  // фактуре вообще нет образца — константы model.js. Такие машины — в
+  // основной группе (кода у них нет).
   const allVehicles = [...vehiclesById.values()];
+  const inMain = (v, kind) => {
+    const c = kind === 'pickup' ? v.pickupGroup : v.deliveryGroup;
+    return !c || c === groups[kind];
+  };
   const deliveryTemplate =
     (printed.deliveryGroup && printed.deliveryGroup.rows) ||
-    (allVehicles.find((v) => v.deliveryRows) || {}).deliveryRows ||
+    (allVehicles.find((v) => v.deliveryRows && inMain(v, 'delivery')) || allVehicles.find((v) => v.deliveryRows) || {}).deliveryRows ||
     DELIVERY_TIER_LABELS.map((label, i) => ({ label, rate: DELIVERY_TIER_RATES[i] }));
   const pickupTemplate =
     (printed.pickupGroup && printed.pickupGroup.rows && printed.pickupGroup.rows[0]) ||
-    (allVehicles.find((v) => v.pickupRows) || { pickupRows: null }).pickupRows?.[0] ||
+    (allVehicles.find((v) => v.pickupRows && inMain(v, 'pickup')) || allVehicles.find((v) => v.pickupRows) || { pickupRows: null }).pickupRows?.[0] ||
     { label: PICKUP_LABEL, rate: PICKUP_RATE };
 
   const vehicles = allVehicles.map((v) => {
@@ -744,6 +888,10 @@ export function parseTokens(tokens, tokenPages = null, tokenY = null) {
       pickupQty: pRow.qty,
       pickupRate: pRow.rate,
       pickupLabel: pRow.label,
+      // код группы храним только если он не основной — у основной его нет
+      deliveryGroup: v.deliveryGroup && v.deliveryGroup !== groups.delivery ? v.deliveryGroup : undefined,
+      pickupGroup: v.pickupGroup && v.pickupGroup !== groups.pickup ? v.pickupGroup : undefined,
+      daily: v.daily,
       ooh: v.ooh,
       surcharges: v.surcharges,
       bonusMalus: v.bonusMalus,
